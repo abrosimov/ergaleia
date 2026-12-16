@@ -20,3 +20,6 @@ AGENTS.override.md
 # OS and IDE
 .DS_Store
 .idea/
+
+# Binary built by `go build` at the root
+/ergaleia

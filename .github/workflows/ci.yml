@@ -30,6 +30,49 @@ jobs:
         with:
           args: -color
 
+  go:
+    name: go
+    runs-on: ubuntu-26.04
+    # agent-tools test sets no per-tool timeout; a hung tool test stops here.
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Tests
+        run: go test -race ./...
+
+      - name: Catalogue check
+        run: go run . agent-tools check --root .
+
+      - name: Tool tests
+        run: go run . agent-tools test --root .
+
+      # buf needs a newer Go than the module's go directive; setup-go exports
+      # GOTOOLCHAIN=local, so let this step fetch the toolchain buf declares.
+      - name: Proto bindings are current
+        env:
+          GOTOOLCHAIN: auto
+        run: |
+          go generate ./...
+          git diff --exit-code -- gen
+          untracked="$(git status --porcelain -- gen)"
+          if [ -n "$untracked" ]; then
+            echo "$untracked"
+            echo "::error::uncommitted generated files under gen"
+            exit 1
+          fi
+
   # Scans the commits this change adds for secrets.
   gitleaks:
     name: gitleaks
@@ -43,7 +86,7 @@ jobs:
   required:
     name: required
     if: always()
-    needs: [actionlint, gitleaks]
+    needs: [actionlint, go, gitleaks]
     runs-on: ubuntu-26.04
     steps:
       - name: All jobs passed

@@ -78,7 +78,7 @@ jobs:
     name: gitleaks
     permissions:
       contents: read
-    uses: abrosimov/.github/.github/workflows/gitleaks.yml@57832b228ebad54d9311d6ad54dbb9279c847913 # master
+    uses: abrosimov/.github/.github/workflows/gitleaks.yml@40e29893851fa9553ca186d5b61fceb64366f70e # master
 
   # The check the baseline ruleset requires once the repository has the
   # topic ci-gated. Every other job belongs in needs; a job skipped on

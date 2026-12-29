@@ -2,6 +2,7 @@ package main_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 
 	agenttoolsv1 "github.com/abrosimov/ergaleia/gen/ergaleia/agenttools/v1"
+	"github.com/abrosimov/ergaleia/internal/schema/infer"
 )
 
 const (
@@ -19,6 +21,12 @@ const (
 	exitUsage  = 2
 	indexRel   = "ai/tools/index.json"
 	agentTools = "agent-tools"
+
+	schemaCommand    = "schema"
+	claudeLog        = "session.log"
+	sessionLog       = "11111111-2222-3333-4444-555555555555.jsonl"
+	claudeConforming = `{"type":"user","version":"2.1.351"}`
+	claudeDrifting   = `{"type":"user","version":"2.1.351","fooBar":1}`
 )
 
 type MainTestSuite struct {
@@ -351,4 +359,123 @@ func (s *MainTestSuite) TestCheckOfARepositoryWithoutToolsSucceeds() {
 
 	s.Require().Equal(exitOK, got.code)
 	s.Require().Empty(got.stderr)
+}
+
+func (s *MainTestSuite) TestHelpListsSchema() {
+	for _, arg := range []string{"help", "-h", "-help", "--help"} {
+		s.Run(arg, func() {
+			got := s.run(s.root, arg)
+
+			s.Require().Equal(exitOK, got.code)
+			s.Require().Contains(got.stdout, schemaCommand)
+			s.Require().Empty(got.stderr)
+		})
+	}
+}
+
+func (s *MainTestSuite) TestSchemaWithoutACommandPrintsUsageToStderrOnly() {
+	got := s.run(s.root, schemaCommand)
+
+	s.Require().Equal(exitUsage, got.code)
+	s.Require().Empty(got.stdout)
+	s.Require().Contains(got.stderr, "ergaleia schema <command>")
+}
+
+func (s *MainTestSuite) TestSchemaHelpPrintsUsageToStdoutOnly() {
+	got := s.run(s.root, schemaCommand, "help")
+
+	s.Require().Equal(exitOK, got.code)
+	s.Require().Contains(got.stdout, "ergaleia schema <command>")
+	s.Require().Empty(got.stderr)
+}
+
+func (s *MainTestSuite) TestSchemaInferMisuseIsAUsageError() {
+	cases := map[string][]string{
+		"no arguments":              {"infer"},
+		"a vendor without a path":   {"infer", "claude"},
+		"an unknown vendor":         {"infer", "gemini", claudeLog},
+		"a flag after the vendor":   {"infer", "claude", "--json", claudeLog},
+		"an unknown flag":           {"infer", "--bogus", "claude", claudeLog},
+		"an unknown schema command": {"frobnicate"},
+	}
+	for name, args := range cases {
+		s.Run(name, func() {
+			s.writeFile(claudeLog, claudeConforming)
+
+			got := s.run(s.root, append([]string{schemaCommand}, args...)...)
+
+			s.Require().Equal(exitUsage, got.code)
+			s.Require().Empty(got.stdout)
+			s.Require().NotEmpty(got.stderr)
+		})
+	}
+}
+
+func (s *MainTestSuite) TestSchemaInferOfAMissingPathFailsWithExitTwo() {
+	got := s.run(s.root, schemaCommand, "infer", "claude", filepath.Join(s.root, "missing.jsonl"))
+
+	s.Require().Equal(exitUsage, got.code)
+	s.Require().Empty(got.stdout)
+	s.Require().Contains(got.stderr, "missing.jsonl")
+}
+
+func (s *MainTestSuite) TestSchemaInferOfAConformingLogExitsZero() {
+	s.writeFile(claudeLog, claudeConforming)
+
+	got := s.run(s.root, schemaCommand, "infer", "claude", claudeLog)
+
+	s.Require().Equal(exitOK, got.code)
+	s.Require().Empty(got.stderr)
+	s.Require().Contains(got.stdout, "claude: 1 files, 1 records, 0 drift findings")
+}
+
+func (s *MainTestSuite) TestSchemaInferOfADriftingLogExitsOne() {
+	s.writeFile(claudeLog, claudeDrifting)
+
+	got := s.run(s.root, schemaCommand, "infer", "claude", claudeLog)
+
+	s.Require().Equal(exitFailed, got.code)
+	s.Require().Empty(got.stderr)
+	s.Require().Contains(got.stdout, "new key")
+	s.Require().Contains(got.stdout, "fooBar")
+}
+
+func (s *MainTestSuite) TestSchemaInferSearchesADirectoryForTheVendorsLogs() {
+	s.writeFile("projects/proj/"+sessionLog, claudeDrifting)
+	s.writeFile("projects/proj/notes.jsonl", "not json")
+
+	got := s.run(s.root, schemaCommand, "infer", "claude", "projects")
+
+	s.Require().Equal(exitFailed, got.code)
+	s.Require().Contains(got.stdout, "claude: 1 files, 1 records")
+}
+
+func (s *MainTestSuite) TestSchemaInferJSONPrintsOneParsableDocument() {
+	s.writeFile(claudeLog, claudeDrifting)
+
+	got := s.run(s.root, schemaCommand, "infer", "--json", "claude", claudeLog)
+
+	s.Require().Equal(exitFailed, got.code)
+	var report infer.Report
+	s.Require().NoError(json.Unmarshal([]byte(got.stdout), &report))
+	s.Require().Equal("claude", report.Vendor)
+	s.Require().True(report.Drift())
+}
+
+func (s *MainTestSuite) TestSchemaInferDraftPrintsProtoForTheNewKeys() {
+	s.writeFile(claudeLog, claudeDrifting)
+
+	got := s.run(s.root, schemaCommand, "infer", "--draft", "claude", claudeLog)
+
+	s.Require().Equal(exitFailed, got.code)
+	s.Require().Contains(got.stdout, `int64 foo_bar = 81 [json_name = "fooBar"];`)
+}
+
+func (s *MainTestSuite) TestSchemaInferReadsCodexRollouts() {
+	s.writeFile("sessions/rollout-a.jsonl", `{"type":"session_meta","payload":{"cli_version":"0.162.1"}}`)
+
+	got := s.run(s.root, schemaCommand, "infer", "codex", "sessions")
+
+	s.Require().Equal(exitOK, got.code)
+	s.Require().Contains(got.stdout, "codex: 1 files, 1 records")
 }

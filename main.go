@@ -9,6 +9,7 @@ import (
 	"syscall"
 
 	"github.com/abrosimov/ergaleia/internal/agenttools"
+	"github.com/abrosimov/ergaleia/internal/schema"
 )
 
 const (
@@ -19,6 +20,7 @@ const (
 
 Commands:
   agent-tools   keep the agent-written tools under ai/tools/ in order
+  schema        compare vendor session logs with the published vendor schemas
 
 Run 'ergaleia <command> help' for the usage of a command.
 `
@@ -39,6 +41,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	switch command := args[0]; command {
 	case "agent-tools":
 		return agenttools.Run(ctx, args[1:], stdout, stderr)
+	case "schema":
+		return schema.Run(ctx, args[1:], stdout, stderr)
 	case "help", "-h", "-help", "--help":
 		if _, err := io.WriteString(stdout, usage); err != nil {
 			return exitFailed

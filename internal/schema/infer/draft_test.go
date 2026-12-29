@@ -228,6 +228,12 @@ func (s *DraftTestSuite) TestARecordWithoutATypeIsListedButNotDrafted() {
 `, path), draft)
 }
 
+func (s *DraftTestSuite) TestAnUnknownTypeWithAKeyThatIsNotAFieldNameStillDraftsItsOtherTopLevelFields() {
+	draft, _ := s.draftOf(claude, s.foo(member("name", str("a")), member("@id", str("x"))))
+
+	s.Require().Regexp(`(?m)^  string name = \d+ \[json_name = "name"\];$`, draft)
+}
+
 func (s *DraftTestSuite) TestNewKeysAreDraftedAsFieldsNumberedAfterTheHighestOne() {
 	draft, _ := s.draftOf(claude, claudeRecord("user", claudeVersion,
 		member("foo-bar", "1"),

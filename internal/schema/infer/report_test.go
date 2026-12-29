@@ -77,6 +77,22 @@ func (s *ReportTestSuite) TestRowsAreOrderedByNumericVersionNotByText() {
 	s.Require().Equal([]string{"2.1.200", "2.1.1000", "2.2.0"}, versions)
 }
 
+func (s *ReportTestSuite) TestPrereleaseNumbersAreOrderedNumericallyNotByText() {
+	path := s.write("rollout-a.jsonl",
+		codexMeta("0.154.0-alpha.10"),
+		codexMeta("0.154.0-alpha.9"),
+		codexMeta("0.154.0-alpha.2"),
+	)
+
+	report := s.run(codex, path)
+
+	var versions []string
+	for _, row := range ofKind(report, infer.KindUnresolvedVersion) {
+		versions = append(versions, row.AppVersion)
+	}
+	s.Require().Equal([]string{"0.154.0-alpha.2", "0.154.0-alpha.9", "0.154.0-alpha.10"}, versions)
+}
+
 func (s *ReportTestSuite) TestDriftRowsPrecedeInformationalOnes() {
 	report := s.mixedReport()
 

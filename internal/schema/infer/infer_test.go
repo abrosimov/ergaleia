@@ -158,6 +158,36 @@ func (s *RunTestSuite) TestAnExplicitFileNextToADirectoryIsReadAlongside() {
 	s.Require().Equal([]string{"inDir", "loose"}, s.markersOf(report))
 }
 
+func (s *RunTestSuite) TestAFileReachedBothThroughItsDirectoryAndByNameIsReadOnce() {
+	path := s.write("projects/"+sessionFile, s.marked("m"))
+	dir := filepath.Dir(path)
+
+	for name, paths := range map[string][]string{
+		"directory first": {dir, path},
+		"file first":      {path, dir},
+		"file twice":      {path, path},
+	} {
+		s.Run(name, func() {
+			report := s.run(claude, paths...)
+
+			s.Require().Equal([]int{1, 1}, []int{report.Files, report.Records})
+			s.Require().Equal(1, s.newKey(report, "m").Count)
+		})
+	}
+}
+
+func (s *RunTestSuite) TestASymlinkedRootDirectoryIsWalked() {
+	real := filepath.Join(s.dir, "real")
+	s.write("real/"+sessionFile, s.marked("m"))
+	link := filepath.Join(s.dir, "link")
+	s.Require().NoError(os.Symlink(real, link))
+
+	report := s.run(claude, link)
+
+	s.Require().Equal([]int{1, 1}, []int{report.Files, len(ofKind(report, infer.KindNewKey))})
+	s.Require().True(report.Drift())
+}
+
 func (s *RunTestSuite) TestASymlinkedLogInADirectoryIsRead() {
 	target := s.write("elsewhere/data.txt", s.marked("linked"))
 	link := filepath.Join(s.dir, "projects", sessionFile)

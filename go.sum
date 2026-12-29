@@ -1,3 +1,5 @@
+github.com/abrosimov/ergaleia-proto v0.2.0 h1:O+Bf8jZ5Pa/biLQTe1heYYgBhStkAgDJdDanLb+MMZ4=
+github.com/abrosimov/ergaleia-proto v0.2.0/go.mod h1:q/Y1iFr1G4mrA+gh1PcnOyF5Vf0ALJ4g+wGKo8fyvm8=
 github.com/google/go-cmp v0.7.0 h1:wk8382ETsv4JYUZwIsn6YpYiWiBsYLSJiTsyBybVuN8=
 github.com/google/go-cmp v0.7.0/go.mod h1:pXiqmnSA92OHEEa9HXL2W4E7lf9JzCmGVUdgjX3N/iU=
 github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=

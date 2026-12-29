@@ -74,3 +74,49 @@ It lints the schema and regenerates `gen/` with the pinned `buf` (see `generate.
 `go run <module>@<version>` builds from the module as published and cannot run `go generate`.
 `buf` needs a newer Go than this module's `go` directive; with `GOTOOLCHAIN=local` set, run
 `GOTOOLCHAIN=auto go generate ./...` so Go can fetch the toolchain `buf` declares.
+
+## schema infer
+
+`ergaleia schema infer` reads vendor session logs and reports where they no longer match the
+vendor schema published in [`ergaleia-proto`](https://github.com/abrosimov/ergaleia-proto), and
+drafts the proto for what is new. It only reads the logs.
+
+```
+ergaleia schema infer [--json] [--draft] <claude|codex> <path>...
+```
+
+Each path is a log file, or a directory searched for the vendor's logs: `<session>.jsonl` and
+`subagents/agent-*.jsonl` for Claude Code (`~/.claude/projects`), `rollout-*.jsonl` for Codex
+(`$CODEX_HOME/sessions`). Flags come before the vendor.
+
+Each record is matched to a schema revision through the schema catalogue: the vendor's entry with
+the greatest application version not above the record's, provided that entry reads later
+versions, otherwise the entry for exactly that version. The version is the record's own
+(`version` in Claude Code, `payload.cli_version` of the `session_meta` line in Codex); a record
+without one takes the last version seen earlier in its file, or else the first one in the file.
+Within the revision, the record's message is the one whose `record` discriminators the record
+satisfies.
+
+| Finding | Meaning | Drift |
+|---|---|---|
+| `invalid json` | A line is not JSON, or not a JSON object | yes |
+| `unresolved version` | The record has no version, or the catalogue has no revision for it | yes |
+| `unknown record type` | No message's discriminators match; named by the values at the discriminator keys, e.g. `type=event_msg,payload.type=foo` | yes |
+| `new key` | An object key that no field has as its JSON name; `google.protobuf.Struct`, `ListValue` and `Value` fields are not looked into | yes |
+| `type mismatch` | A JSON type the field would not decode from as proto-JSON; a null field value is always accepted | yes |
+| `record type never seen` | A message no record matched | no |
+| `field never seen` | A field no record of its type carried | no |
+
+Findings are aggregated, not listed per line: each row counts the records with the same finding
+for one application version, revision, record type and key path, and names the first `file:line`
+where it occurred. Key paths join object keys with `.`, with `[]` for the elements of a list and
+`{}` for the values of a map. The report holds key paths, JSON types and discriminator values,
+never other record content. `--json` prints the same report as JSON.
+
+`--draft` adds, after the report, a draft message for each unknown record type, with its `record`
+option and fields inferred from the records (`string`, `bool`, `int64`, `double`, nested messages
+for objects, repeated fields for arrays, `google.protobuf.Value` where the type varies,
+`google.protobuf.Struct` for objects whose keys look like ids rather than names), and for
+each message with new keys the field lines to append, numbered after its highest field number.
+
+Exit status is 0 without drift, 1 when there is drift, and 2 on a usage or I/O error.

@@ -122,7 +122,7 @@ option and fields inferred from the records (`string`, `bool`, `int64`, `double`
 for objects, repeated fields for arrays, `google.protobuf.Value` where the type varies,
 `google.protobuf.Struct` for nested objects whose keys look like ids rather than names), and for
 each message with new keys the field lines to append, numbered after its highest field number.
-A top-level key that is not a field name is left out of the draft message and named in a
-`// not drafted` comment inside it.
+A top-level key that is not a field name, or that comes after the first 256 fields, is left out
+of the draft message and named, with the reason, in a `// not drafted` comment inside it.
 
 Exit status is 0 without drift, 1 when there is drift, and 2 on a usage or I/O error.

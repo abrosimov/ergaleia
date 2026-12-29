@@ -1,0 +1,406 @@
+package infer_test
+
+import (
+	"context"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/suite"
+
+	"github.com/abrosimov/ergaleia/internal/schema/infer"
+)
+
+const (
+	detailNotJSON   = "not valid JSON"
+	detailNotObject = "not a JSON object"
+	bigLine         = 5 << 20
+)
+
+type RunTestSuite struct {
+	InferTestSuite
+}
+
+func TestRunTestSuite(t *testing.T) {
+	suite.Run(t, new(RunTestSuite))
+}
+
+func (s *RunTestSuite) marked(name string) string {
+	return claudeRecord("user", claudeVersion, member(name, "1"))
+}
+
+func (s *RunTestSuite) markedCodex(name string) string {
+	return codexMeta(codexVersion, member(name, "1"))
+}
+
+func (s *RunTestSuite) markersOf(report *infer.Report) []string {
+	return keyPathsOf(ofKind(report, infer.KindNewKey))
+}
+
+func (s *RunTestSuite) TestVendorsListsClaudeAndCodex() {
+	s.Require().Equal([]string{claude, codex}, infer.Vendors())
+}
+
+func (s *RunTestSuite) TestRunRejectsAnUnknownVendor() {
+	path := s.write("a.jsonl", s.marked("m"))
+
+	report, err := infer.Run(s.T().Context(), infer.Options{Vendor: "gemini", Paths: []string{path}})
+
+	s.Require().ErrorIs(err, infer.ErrUnknownVendor)
+	s.Require().Nil(report)
+}
+
+func (s *RunTestSuite) TestRunFailsForAMissingPath() {
+	good := s.write("a.jsonl", s.marked("m"))
+
+	for name, paths := range map[string][]string{
+		"only path":      {filepath.Join(s.dir, "missing.jsonl")},
+		"after a file":   {good, filepath.Join(s.dir, "missing.jsonl")},
+		"missing parent": {filepath.Join(s.dir, "nope", "x.jsonl")},
+	} {
+		s.Run(name, func() {
+			report, err := infer.Run(s.T().Context(), infer.Options{Vendor: claude, Paths: paths})
+
+			s.Require().ErrorIs(err, fs.ErrNotExist)
+			s.Require().Nil(report)
+		})
+	}
+}
+
+func (s *RunTestSuite) TestRunWithACancelledContextFailsBeforeReadingAFile() {
+	path := s.write("a.jsonl", s.marked("m"))
+	ctx, cancel := context.WithCancel(s.T().Context())
+	cancel()
+
+	report, err := infer.Run(ctx, infer.Options{Vendor: claude, Paths: []string{path}})
+
+	s.Require().ErrorIs(err, context.Canceled)
+	s.Require().Nil(report)
+}
+
+func (s *RunTestSuite) TestAnEmptyDirectoryHasNothingToReport() {
+	empty := filepath.Join(s.dir, "empty")
+	s.Require().NoError(os.MkdirAll(empty, 0o755))
+
+	report := s.run(claude, empty)
+
+	s.Require().Equal(0, report.Files)
+	s.Require().Equal(0, report.Records)
+	s.Require().Empty(report.Findings)
+	s.Require().False(report.Drift())
+}
+
+func (s *RunTestSuite) TestAnEmptyFileIsReadWithoutFindings() {
+	path := s.writeRaw("a.jsonl", "")
+
+	report := s.run(claude, path)
+
+	s.Require().Equal(1, report.Files)
+	s.Require().Equal(0, report.Records)
+	s.Require().Empty(report.Findings)
+}
+
+func (s *RunTestSuite) TestAClaudeDirectoryYieldsSessionAndSubagentLogsOnly() {
+	s.write("projects/proj/"+sessionFile, s.marked("session"))
+	s.write("projects/proj/"+strings.TrimSuffix(sessionFile, ".jsonl")+"/subagents/agent-a.jsonl", s.marked("subagent"))
+	s.write("projects/proj/"+strings.TrimSuffix(sessionFile, ".jsonl")+"/workflows/x/journal.jsonl", s.marked("journal"))
+	s.write("projects/proj/notes.jsonl", s.marked("notes"))
+	s.write("projects/proj/"+sessionFile+".bak", s.marked("backup"))
+	s.write("projects/proj/"+sessionFile+".txt", s.marked("text"))
+
+	report := s.run(claude, filepath.Join(s.dir, "projects"))
+
+	s.Require().Equal(2, report.Files)
+	s.Require().Equal([]string{"session", "subagent"}, s.markersOf(report))
+}
+
+func (s *RunTestSuite) TestACodexDirectoryYieldsRolloutLogsOnly() {
+	s.write("sessions/2026/12/29/rollout-2026-12-29T10-00-00-abc.jsonl", s.markedCodex("rollout"))
+	s.write("sessions/2026/12/29/other.jsonl", s.markedCodex("other"))
+	s.write("sessions/agent-x.jsonl", s.markedCodex("agent"))
+	s.write("sessions/"+sessionFile, s.markedCodex("uuid"))
+	s.write("sessions/rollout-1.jsonl.gz", s.markedCodex("gzip"))
+
+	report := s.run(codex, filepath.Join(s.dir, "sessions"))
+
+	s.Require().Equal(1, report.Files)
+	s.Require().Equal([]string{"rollout"}, s.markersOf(report))
+}
+
+func (s *RunTestSuite) TestAClaudeDirectoryIsNotReadAsCodexLogs() {
+	s.write("projects/"+sessionFile, s.marked("session"))
+
+	report := s.run(codex, filepath.Join(s.dir, "projects"))
+
+	s.Require().Equal(0, report.Files)
+}
+
+func (s *RunTestSuite) TestAnExplicitFileIsReadWhateverItIsNamed() {
+	path := s.write("whatever.txt", s.marked("explicit"))
+
+	report := s.run(claude, path)
+
+	s.Require().Equal(1, report.Files)
+	s.Require().Equal([]string{"explicit"}, s.markersOf(report))
+}
+
+func (s *RunTestSuite) TestAnExplicitFileNextToADirectoryIsReadAlongside() {
+	s.write("projects/"+sessionFile, s.marked("inDir"))
+	explicit := s.write("loose.log", s.marked("loose"))
+
+	report := s.run(claude, filepath.Join(s.dir, "projects"), explicit)
+
+	s.Require().Equal(2, report.Files)
+	s.Require().Equal([]string{"inDir", "loose"}, s.markersOf(report))
+}
+
+func (s *RunTestSuite) TestASymlinkedLogInADirectoryIsRead() {
+	target := s.write("elsewhere/data.txt", s.marked("linked"))
+	link := filepath.Join(s.dir, "projects", sessionFile)
+	s.Require().NoError(os.MkdirAll(filepath.Dir(link), 0o755))
+	s.Require().NoError(os.Symlink(target, link))
+
+	report := s.run(claude, filepath.Join(s.dir, "projects"))
+
+	s.Require().Equal(1, report.Files)
+	s.Require().Equal([]string{"linked"}, s.markersOf(report))
+}
+
+func (s *RunTestSuite) TestALogThatCannotBeOpenedAbortsTheRunWithoutAReport() {
+	good := s.write("projects/00000000-2222-3333-4444-555555555555.jsonl", s.marked("m"))
+	dangling := filepath.Join(s.dir, "projects", sessionFile)
+	s.Require().NoError(os.Symlink(filepath.Join(s.dir, "nowhere"), dangling))
+
+	report, err := infer.Run(s.T().Context(), infer.Options{Vendor: claude, Paths: []string{filepath.Dir(good)}})
+
+	s.Require().ErrorIs(err, fs.ErrNotExist)
+	s.Require().Nil(report)
+}
+
+func (s *RunTestSuite) TestEachKindOfLineIsClassifiedAsInvalidJSONOrNotAnObject() {
+	cases := []struct {
+		line   string
+		detail string
+	}{
+		{line: `not json`, detail: detailNotJSON},
+		{line: `{"a":`, detail: detailNotJSON},
+		{line: `{} x`, detail: detailNotJSON},
+		{line: `{"a":1}}`, detail: detailNotJSON},
+		{line: `{"a":1,}`, detail: detailNotJSON},
+		{line: `{'a':1}`, detail: detailNotJSON},
+		{line: `{1:2}`, detail: detailNotJSON},
+		{line: `[1`, detail: detailNotJSON},
+		{line: "\xff\xfe", detail: detailNotJSON},
+		{line: `{"a":1} {"b":2}`, detail: detailNotJSON},
+		{line: `{"a":1} 7`, detail: detailNotJSON},
+		{line: `[1]`, detail: detailNotObject},
+		{line: `[]`, detail: detailNotObject},
+		{line: `7`, detail: detailNotObject},
+		{line: `"text"`, detail: detailNotObject},
+		{line: `null`, detail: detailNotObject},
+		{line: `true`, detail: detailNotObject},
+	}
+	for _, tc := range cases {
+		s.Run(tc.line, func() {
+			path := s.write("a.jsonl", tc.line)
+
+			report := s.run(claude, path)
+
+			row := s.one(report, infer.KindInvalidJSON)
+			s.Require().Equal(tc.detail, row.Detail)
+			s.Require().Equal(1, row.Count)
+			s.Require().Empty(ofKind(report, infer.KindUnresolvedVersion))
+			s.Require().Empty(ofKind(report, infer.KindNewKey))
+		})
+	}
+}
+
+func (s *RunTestSuite) TestFilesAreWalkedInPathOrderAndLexicallyWithinADirectory() {
+	s.write("p/b/"+sessionFile, s.marked("shared"))
+	s.write("p/a/"+sessionFile, s.marked("shared"))
+	s.write("q/"+sessionFile, s.marked("shared"))
+	p, q := filepath.Join(s.dir, "p"), filepath.Join(s.dir, "q")
+
+	forward := s.newKey(s.run(claude, p, q), "shared")
+	reversed := s.newKey(s.run(claude, q, p), "shared")
+
+	s.Require().Equal(3, forward.Count)
+	s.Require().Equal(filepath.Join(p, "a", sessionFile), forward.First.File)
+	s.Require().Equal(filepath.Join(q, sessionFile), reversed.First.File)
+}
+
+func (s *RunTestSuite) TestRecordsCountsEveryNonBlankLineIncludingInvalidOnes() {
+	path := s.writeRaw("a.jsonl", "not json\n\n"+claudeRecord("user", claudeVersion)+"\n   \n[1]\n")
+
+	report := s.run(claude, path)
+
+	s.Require().Equal(1, report.Files)
+	s.Require().Equal(3, report.Records)
+}
+
+func (s *RunTestSuite) TestInvalidLinesAreAggregatedPerFileAndDetail() {
+	path := s.writeRaw("a.jsonl", strings.Join([]string{
+		"not json",
+		claudeRecord("user", claudeVersion),
+		"",
+		"not json again",
+		"[1]",
+		"5",
+		`"text"`,
+		"null",
+		claudeRecord("user", claudeVersion) + " " + claudeRecord("user", claudeVersion),
+		"   ",
+		`{"a":`,
+	}, "\n")+"\n")
+
+	report := s.run(claude, path)
+
+	invalid := ofKind(report, infer.KindInvalidJSON)
+	s.Require().Len(invalid, 2)
+	var notJSON, notObject infer.Finding
+	for _, f := range invalid {
+		switch f.Detail {
+		case detailNotJSON:
+			notJSON = f
+		case detailNotObject:
+			notObject = f
+		}
+	}
+	s.Require().Equal(4, notJSON.Count)
+	s.Require().Equal(&infer.Location{File: path, Line: 1}, notJSON.First)
+	s.Require().Equal(4, notObject.Count)
+	s.Require().Equal(&infer.Location{File: path, Line: 5}, notObject.First)
+	s.Require().Equal([]string{"array", "null", "number", "string"}, notObject.Observed)
+	s.Require().True(notJSON.Drift)
+	s.Require().True(report.Drift())
+}
+
+func (s *RunTestSuite) TestInvalidLinesInTwoFilesGiveOneRowEach() {
+	a := s.writeRaw("a.jsonl", "not json\nnot json\n")
+	b := s.writeRaw("b.jsonl", "oops\n")
+
+	report := s.run(claude, a, b)
+
+	invalid := ofKind(report, infer.KindInvalidJSON)
+	s.Require().Len(invalid, 2)
+	counts := map[string]int{}
+	for _, f := range invalid {
+		counts[f.First.File] = f.Count
+	}
+	s.Require().Equal(map[string]int{a: 2, b: 1}, counts)
+}
+
+func (s *RunTestSuite) TestBlankLinesAreSkippedButCountedInLineNumbers() {
+	path := s.writeRaw("a.jsonl", "\n\n   \t\nnot json\n")
+
+	report := s.run(claude, path)
+
+	s.Require().Equal(4, s.one(report, infer.KindInvalidJSON).First.Line)
+}
+
+func (s *RunTestSuite) TestInvalidLinesDoNotStopLaterRecordsFromBeingAnalysed() {
+	path := s.write("a.jsonl", "not json", "[1]", s.marked("after"))
+
+	report := s.run(claude, path)
+
+	s.Require().Equal(3, s.newKey(report, "after").First.Line)
+}
+
+func (s *RunTestSuite) TestALastLineWithoutANewlineIsRead() {
+	for name, tail := range map[string]string{
+		"record":  s.marked("last"),
+		"invalid": "not json",
+	} {
+		s.Run(name, func() {
+			path := s.writeRaw("a.jsonl", s.marked("first")+"\n"+tail)
+
+			report := s.run(claude, path)
+
+			s.Require().Equal(2, report.Records)
+			if name == "record" {
+				s.Require().Equal(2, s.newKey(report, "last").First.Line)
+				return
+			}
+			s.Require().Equal(2, s.one(report, infer.KindInvalidJSON).First.Line)
+		})
+	}
+}
+
+func (s *RunTestSuite) TestCRLFLineEndingsAreAccepted() {
+	path := s.writeRaw("a.jsonl", s.marked("one")+"\r\n"+s.marked("two")+"\r\n")
+
+	report := s.run(claude, path)
+
+	s.Require().Empty(ofKind(report, infer.KindInvalidJSON))
+	s.Require().Equal([]string{"one", "two"}, s.markersOf(report))
+	s.Require().Equal(2, s.newKey(report, "two").First.Line)
+}
+
+func (s *RunTestSuite) TestALineOfSeveralMegabytesIsAnalysedNotFailed() {
+	huge := strings.Repeat("a", bigLine)
+	path := s.write("a.jsonl",
+		claudeRecord("user", claudeVersion, member("cwd", str(huge))),
+		s.marked("after"),
+	)
+
+	report := s.run(claude, path)
+
+	s.Require().Equal(2, report.Records)
+	s.Require().Empty(ofKind(report, infer.KindInvalidJSON))
+	s.Require().Equal(2, s.newKey(report, "after").First.Line)
+	s.Require().Empty(ofKind(report, infer.KindTypeMismatch))
+}
+
+func (s *RunTestSuite) TestAnInvalidLineOfSeveralMegabytesIsReportedAtItsLine() {
+	path := s.write("a.jsonl", strings.Repeat("x", bigLine), s.marked("after"))
+
+	report := s.run(claude, path)
+
+	s.Require().Equal(1, s.one(report, infer.KindInvalidJSON).First.Line)
+	s.Require().Equal(2, s.newKey(report, "after").First.Line)
+}
+
+func (s *RunTestSuite) TestAVersionFreeLineOfSeveralMegabytesStillFindsTheFilesVersion() {
+	huge := strings.Repeat("a", bigLine)
+	path := s.write("a.jsonl",
+		claudeRecord("user", "", member("cwd", str(huge)), member("zzz", "1")),
+		claudeRecord("user", "2.1.200"),
+	)
+
+	report := s.run(claude, path)
+
+	s.Require().Equal("2.1.200", s.newKey(report, "zzz").AppVersion)
+}
+
+func (s *RunTestSuite) TestDeeplyNestedJSONIsHandledWithoutCrashing() {
+	const depth = 50_000
+	nested := strings.Repeat(`{"a":`, depth) + "1" + strings.Repeat("}", depth)
+	path := s.write("a.jsonl", claudeRecord("user", claudeVersion, member("toolUseResult", nested)))
+
+	report := s.run(claude, path)
+
+	s.Require().Equal(1, report.Records)
+	s.Require().Empty(ofKind(report, infer.KindTypeMismatch))
+}
+
+func (s *RunTestSuite) TestAKeyRepeatedInsideOneRecordCountsTheRecordOnce() {
+	block := object(member("type", str("text")), member("x", "1"))
+	path := s.write("a.jsonl", claudeRecord("assistant", claudeVersion,
+		member("message", object(member("content", "["+block+","+block+","+block+"]")))))
+
+	report := s.run(claude, path)
+
+	s.Require().Equal(1, s.newKey(report, "message.content[].x").Count)
+}
+
+func (s *RunTestSuite) TestATypeMismatchRepeatedInsideOneRecordCountsTheRecordOnce() {
+	block := object(member("type", "5"))
+	path := s.write("a.jsonl", claudeRecord("assistant", claudeVersion,
+		member("message", object(member("content", "["+block+","+block+"]")))))
+
+	report := s.run(claude, path)
+
+	s.Require().Equal(1, s.one(report, infer.KindTypeMismatch).Count)
+}

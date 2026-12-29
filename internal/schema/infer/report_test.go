@@ -93,6 +93,71 @@ func (s *ReportTestSuite) TestPrereleaseNumbersAreOrderedNumericallyNotByText() 
 	s.Require().Equal([]string{"0.154.0-alpha.2", "0.154.0-alpha.9", "0.154.0-alpha.10"}, versions)
 }
 
+func (s *ReportTestSuite) TestPrereleaseIdentifiersAreOrderedAsSemVerSectionElevenSays() {
+	cases := []struct {
+		name          string
+		lower, higher string
+	}{
+		{name: "a shorter set of identifiers is lower", lower: "alpha", higher: "alpha.1"},
+		{name: "a numeric identifier is lower than an alphanumeric one", lower: "1", higher: "alpha"},
+		{name: "a numeric identifier is lower than an alphanumeric one after a shared one", lower: "alpha.1", higher: "alpha.beta"},
+		{name: "numeric identifiers compare as numbers", lower: "alpha.2", higher: "alpha.10"},
+		{name: "numeric identifiers compare as numbers when only the digit count differs", lower: "alpha.9", higher: "alpha.10"},
+		{name: "alphanumeric identifiers compare as text", lower: "alpha", higher: "beta"},
+		{name: "uppercase sorts before lowercase", lower: "Z", higher: "a"},
+		{name: "a longer identifier with the same start is higher", lower: "alpha", higher: "alphabet"},
+		{name: "an earlier identifier decides before a later one", lower: "alpha.9.9", higher: "beta.1"},
+		{name: "any prerelease is lower than the release", lower: "rc.1", higher: ""},
+	}
+	for _, tc := range cases {
+		s.Run(tc.name, func() {
+			versionOf := func(prerelease string) string {
+				if prerelease == "" {
+					return "0.154.0"
+				}
+				return "0.154.0-" + prerelease
+			}
+			want := []string{versionOf(tc.lower), versionOf(tc.higher)}
+			for name, lines := range map[string][]string{
+				"lower first":  {codexMeta(want[0]), codexMeta(want[1])},
+				"higher first": {codexMeta(want[1]), codexMeta(want[0])},
+			} {
+				s.Run(name, func() {
+					path := s.write("rollout-a.jsonl", lines...)
+
+					report := s.run(codex, path)
+
+					var versions []string
+					for _, row := range ofKind(report, infer.KindUnresolvedVersion) {
+						versions = append(versions, row.AppVersion)
+					}
+					s.Require().Equal(want, versions)
+				})
+			}
+		})
+	}
+}
+
+func (s *ReportTestSuite) TestPrereleasesFollowTheSemVerSpecificationExampleChain() {
+	chain := []string{
+		"0.154.0-alpha", "0.154.0-alpha.1", "0.154.0-alpha.beta", "0.154.0-beta",
+		"0.154.0-beta.2", "0.154.0-beta.11", "0.154.0-rc.1", "0.154.0",
+	}
+	lines := make([]string, 0, len(chain))
+	for _, version := range slices.Backward(chain) {
+		lines = append(lines, codexMeta(version))
+	}
+	path := s.write("rollout-a.jsonl", lines...)
+
+	report := s.run(codex, path)
+
+	var versions []string
+	for _, row := range ofKind(report, infer.KindUnresolvedVersion) {
+		versions = append(versions, row.AppVersion)
+	}
+	s.Require().Equal(chain, versions)
+}
+
 func (s *ReportTestSuite) TestDriftRowsPrecedeInformationalOnes() {
 	report := s.mixedReport()
 

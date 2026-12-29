@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -232,6 +234,101 @@ func (s *DraftTestSuite) TestAnUnknownTypeWithAKeyThatIsNotAFieldNameStillDrafts
 	draft, _ := s.draftOf(claude, s.foo(member("name", str("a")), member("@id", str("x"))))
 
 	s.Require().Regexp(`(?m)^  string name = \d+ \[json_name = "name"\];$`, draft)
+}
+
+func topLevelKey(i int) string {
+	return fmt.Sprintf("f%c%c", 'a'+i/26, 'a'+i%26)
+}
+
+func notDraftedLines(draft string) []string {
+	var lines []string
+	for line := range strings.Lines(draft) {
+		if strings.HasPrefix(line, "  // not drafted:") {
+			lines = append(lines, strings.TrimSuffix(line, "\n"))
+		}
+	}
+	return lines
+}
+
+func (s *DraftTestSuite) TestTopLevelKeysPastTheFieldLimitAreNotedAndNotDrafted() {
+	const (
+		limit = 256
+		fixed = 2
+	)
+	cases := []struct {
+		name  string
+		extra int
+	}{
+		{name: "one under the limit", extra: limit - fixed - 1},
+		{name: "exactly at the limit", extra: limit - fixed},
+		{name: "one over the limit", extra: limit - fixed + 1},
+		{name: "well over the limit", extra: 300},
+	}
+	for _, tc := range cases {
+		s.Run(tc.name, func() {
+			keys := make([]string, 0, tc.extra)
+			members := make([]string, 0, tc.extra)
+			for i := range tc.extra {
+				keys = append(keys, topLevelKey(i))
+				members = append(members, member(keys[i], "1"))
+			}
+			dropped := keys[min(limit-fixed, len(keys)):]
+			var want []string
+			for _, key := range slices.Sorted(slices.Values(dropped)) {
+				want = append(want, fmt.Sprintf("  // not drafted: key %q is past the limit of %d fields", key, limit))
+			}
+
+			draft, _ := s.draftOf(claude, s.foo(members...))
+
+			s.Require().Equal(want, notDraftedLines(draft))
+			s.Require().Len(regexp.MustCompile(`(?m)^  \S+ \S+ = \d+ \[json_name = `).FindAllString(draft, -1), min(tc.extra, limit-fixed)+fixed)
+			for _, key := range dropped {
+				s.Require().NotContains(draft, fmt.Sprintf("[json_name = %q]", key))
+			}
+			if len(dropped) == 0 {
+				return
+			}
+			s.Require().Contains(draft, "  };\n\n"+strings.Join(want, "\n")+"\n  int64 faa = 1 [json_name = \"faa\"];\n")
+			s.Require().Contains(draft, fmt.Sprintf("  int64 %s = ", keys[limit-fixed-1]))
+			s.Require().Contains(draft, "  string version = 256 [json_name = \"version\"];\n")
+		})
+	}
+}
+
+func (s *DraftTestSuite) TestTopLevelKeysThatAreNotFieldNamesAreNotedAndNotDrafted() {
+	draft, _ := s.draftOf(claude, s.foo(
+		member("name", str("a")),
+		member("toolu_01234", "1"),
+		member("a b", "1"),
+		member("@id", "1"),
+		member("1a", "1"),
+		member("k1234", "1"),
+	))
+
+	s.Require().Contains(draft, "  };\n\n"+strings.Join([]string{
+		`  // not drafted: key "1a" is not a field name`,
+		`  // not drafted: key "@id" is not a field name`,
+		`  // not drafted: key "a b" is not a field name`,
+		`  // not drafted: key "k1234" is not a field name`,
+		`  // not drafted: key "toolu_01234" is not a field name`,
+	}, "\n")+"\n  string name = 1 [json_name = \"name\"];\n")
+	s.Require().Len(notDraftedLines(draft), 5)
+}
+
+func (s *DraftTestSuite) TestAKeyThatIsNotAFieldNameIsNotedAsSuchEvenOnceTheLimitIsReached() {
+	const limit = 256
+	members := make([]string, 0, limit)
+	for i := range limit - 2 {
+		members = append(members, member(topLevelKey(i), "1"))
+	}
+	members = append(members, member("@id", "1"), member(topLevelKey(limit), "1"))
+
+	draft, _ := s.draftOf(claude, s.foo(members...))
+
+	s.Require().Equal([]string{
+		`  // not drafted: key "@id" is not a field name`,
+		fmt.Sprintf(`  // not drafted: key %q is past the limit of 256 fields`, topLevelKey(limit)),
+	}, notDraftedLines(draft))
 }
 
 func (s *DraftTestSuite) TestNewKeysAreDraftedAsFieldsNumberedAfterTheHighestOne() {

@@ -188,6 +188,86 @@ func (s *RunTestSuite) TestASymlinkedRootDirectoryIsWalked() {
 	s.Require().True(report.Drift())
 }
 
+func (s *RunTestSuite) TestASymlinkedRootNamesItsLogsUnderTheLinkNotTheTarget() {
+	real := filepath.Join(s.dir, "real")
+	s.write("real/proj/"+sessionFile, s.marked("m"))
+	s.write("real/agent-x.jsonl", "not json")
+	link := filepath.Join(s.dir, "link")
+	s.Require().NoError(os.Symlink(real, link))
+	chained := filepath.Join(s.dir, "chained")
+	s.Require().NoError(os.Symlink(link, chained))
+
+	for name, root := range map[string]string{"a link": link, "a link to a link": chained} {
+		s.Run(name, func() {
+			report := s.run(claude, root)
+
+			s.Require().Equal(2, report.Files)
+			s.Require().Equal(&infer.Location{File: filepath.Join(root, "proj", sessionFile), Line: 1}, s.newKey(report, "m").First)
+			s.Require().Equal(&infer.Location{File: filepath.Join(root, "agent-x.jsonl"), Line: 1}, s.one(report, infer.KindInvalidJSON).First)
+		})
+	}
+}
+
+func (s *RunTestSuite) TestARootGivenByLinkAndByTargetIsReadOnceUnderTheFirstNameGiven() {
+	real := filepath.Join(s.dir, "real")
+	s.write("real/"+sessionFile, s.marked("m"))
+	link := filepath.Join(s.dir, "link")
+	s.Require().NoError(os.Symlink(real, link))
+
+	cases := []struct {
+		name  string
+		paths []string
+		root  string
+	}{
+		{name: "link first", paths: []string{link, real}, root: link},
+		{name: "target first", paths: []string{real, link}, root: real},
+	}
+	for _, tc := range cases {
+		s.Run(tc.name, func() {
+			report := s.run(claude, tc.paths...)
+
+			s.Require().Equal([]int{1, 1}, []int{report.Files, report.Records})
+			row := s.newKey(report, "m")
+			s.Require().Equal(1, row.Count)
+			s.Require().Equal(&infer.Location{File: filepath.Join(tc.root, sessionFile), Line: 1}, row.First)
+		})
+	}
+}
+
+func (s *RunTestSuite) TestSeveralNamesForOneFileInADirectoryReadItOnceUnderTheFirstNameMet() {
+	const (
+		early = "00000000-2222-3333-4444-555555555555.jsonl"
+		late  = sessionFile
+	)
+	cases := []struct {
+		name  string
+		real  string
+		links []string
+		want  string
+	}{
+		{name: "two links to a file elsewhere", real: "elsewhere/data.txt", links: []string{late, early}, want: early},
+		{name: "a link sorting before the file", real: "projects/" + late, links: []string{early}, want: early},
+		{name: "a link sorting after the file", real: "projects/" + early, links: []string{late}, want: early},
+	}
+	for _, tc := range cases {
+		s.Run(tc.name, func() {
+			target := s.write(tc.real, s.marked("m"))
+			projects := filepath.Join(s.dir, "projects")
+			s.Require().NoError(os.MkdirAll(projects, 0o755))
+			for _, link := range tc.links {
+				s.Require().NoError(os.Symlink(target, filepath.Join(projects, link)))
+			}
+
+			report := s.run(claude, projects)
+
+			s.Require().Equal([]int{1, 1}, []int{report.Files, report.Records})
+			row := s.newKey(report, "m")
+			s.Require().Equal(1, row.Count)
+			s.Require().Equal(&infer.Location{File: filepath.Join(projects, tc.want), Line: 1}, row.First)
+		})
+	}
+}
+
 func (s *RunTestSuite) TestASymlinkedLogInADirectoryIsRead() {
 	target := s.write("elsewhere/data.txt", s.marked("linked"))
 	link := filepath.Join(s.dir, "projects", sessionFile)

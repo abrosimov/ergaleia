@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/suite"
@@ -16,6 +17,7 @@ import (
 const (
 	detailNotJSON   = "not valid JSON"
 	detailNotObject = "not a JSON object"
+	detailTooDeep   = "nested deeper than 10000 levels"
 	bigLine         = 5 << 20
 )
 
@@ -168,14 +170,43 @@ func (s *RunTestSuite) TestASymlinkedLogInADirectoryIsRead() {
 	s.Require().Equal([]string{"linked"}, s.markersOf(report))
 }
 
-func (s *RunTestSuite) TestALogThatCannotBeOpenedAbortsTheRunWithoutAReport() {
+func (s *RunTestSuite) TestADanglingSymlinkMetWhileWalkingADirectoryIsSkipped() {
 	good := s.write("projects/00000000-2222-3333-4444-555555555555.jsonl", s.marked("m"))
 	dangling := filepath.Join(s.dir, "projects", sessionFile)
 	s.Require().NoError(os.Symlink(filepath.Join(s.dir, "nowhere"), dangling))
 
+	report := s.run(claude, filepath.Dir(good))
+
+	s.Require().Equal(1, report.Files)
+	s.Require().Equal([]string{"m"}, s.markersOf(report))
+}
+
+func (s *RunTestSuite) TestADanglingSymlinkNamedOnTheCommandLineFails() {
+	good := s.write("a.jsonl", s.marked("m"))
+	dangling := filepath.Join(s.dir, sessionFile)
+	s.Require().NoError(os.Symlink(filepath.Join(s.dir, "nowhere"), dangling))
+
+	for name, paths := range map[string][]string{
+		"alone":        {dangling},
+		"after a file": {good, dangling},
+	} {
+		s.Run(name, func() {
+			report, err := infer.Run(s.T().Context(), infer.Options{Vendor: claude, Paths: paths})
+
+			s.Require().ErrorIs(err, fs.ErrNotExist)
+			s.Require().Nil(report)
+		})
+	}
+}
+
+func (s *RunTestSuite) TestASymlinkLoopMetWhileWalkingADirectoryAbortsTheRunWithoutAReport() {
+	good := s.write("projects/00000000-2222-3333-4444-555555555555.jsonl", s.marked("m"))
+	loop := filepath.Join(s.dir, "projects", sessionFile)
+	s.Require().NoError(os.Symlink(loop, loop))
+
 	report, err := infer.Run(s.T().Context(), infer.Options{Vendor: claude, Paths: []string{filepath.Dir(good)}})
 
-	s.Require().ErrorIs(err, fs.ErrNotExist)
+	s.Require().ErrorIs(err, syscall.ELOOP)
 	s.Require().Nil(report)
 }
 
@@ -374,15 +405,65 @@ func (s *RunTestSuite) TestAVersionFreeLineOfSeveralMegabytesStillFindsTheFilesV
 	s.Require().Equal("2.1.200", s.newKey(report, "zzz").AppVersion)
 }
 
-func (s *RunTestSuite) TestDeeplyNestedJSONIsHandledWithoutCrashing() {
-	const depth = 50_000
-	nested := strings.Repeat(`{"a":`, depth) + "1" + strings.Repeat("}", depth)
-	path := s.write("a.jsonl", claudeRecord("user", claudeVersion, member("toolUseResult", nested)))
+func (s *RunTestSuite) TestJSONNestedBeyondTheLimitIsInvalidAndTheLimitItselfIsRead() {
+	const limit = 10_000
+	objects := func(levels int) string {
+		return strings.Repeat(`{"a":`, levels) + "1" + strings.Repeat("}", levels)
+	}
+	arrays := func(levels int) string {
+		return strings.Repeat("[", levels) + strings.Repeat("]", levels)
+	}
+	// The record's own object is the first level.
+	record := func(levels int) string {
+		return claudeRecord("user", claudeVersion, member("toolUseResult", objects(levels-1)))
+	}
+	cases := []struct {
+		name   string
+		line   string
+		detail string
+	}{
+		{name: "record at the limit", line: record(limit)},
+		{name: "record one level beyond", line: record(limit + 1), detail: detailTooDeep},
+		{name: "record far beyond", line: record(50_000), detail: detailTooDeep},
+		{name: "array at the limit", line: arrays(limit), detail: detailNotObject},
+		{name: "array one level beyond", line: arrays(limit + 1), detail: detailTooDeep},
+	}
+	for _, tc := range cases {
+		s.Run(tc.name, func() {
+			path := s.write("a.jsonl", tc.line, s.marked("after"))
+
+			report := s.run(claude, path)
+
+			s.Require().Equal(2, report.Records)
+			s.Require().Equal(2, s.newKey(report, "after").First.Line)
+			s.Require().Empty(ofKind(report, infer.KindUnresolvedVersion))
+			s.Require().Empty(ofKind(report, infer.KindTypeMismatch))
+			if tc.detail == "" {
+				s.Require().Empty(ofKind(report, infer.KindInvalidJSON))
+				s.Require().Empty(ofKind(report, infer.KindUnknownRecordType))
+				return
+			}
+			row := s.one(report, infer.KindInvalidJSON)
+			s.Require().Equal(tc.detail, row.Detail)
+			s.Require().Equal(1, row.Count)
+			s.Require().Equal(&infer.Location{File: path, Line: 1}, row.First)
+			s.Require().True(row.Drift)
+		})
+	}
+}
+
+func (s *RunTestSuite) TestAVersionFreeLineNestedBeyondTheLimitDoesNotHideTheFilesVersion() {
+	deep := strings.Repeat(`{"a":`, 20_000) + "1" + strings.Repeat("}", 20_000)
+	path := s.write("a.jsonl",
+		deep,
+		claudeRecord("user", "", member("zzz", "1")),
+		claudeRecord("user", "2.1.200"),
+	)
 
 	report := s.run(claude, path)
 
-	s.Require().Equal(1, report.Records)
-	s.Require().Empty(ofKind(report, infer.KindTypeMismatch))
+	s.Require().Equal("2.1.200", s.newKey(report, "zzz").AppVersion)
+	s.Require().Equal(detailTooDeep, s.one(report, infer.KindInvalidJSON).Detail)
 }
 
 func (s *RunTestSuite) TestAKeyRepeatedInsideOneRecordCountsTheRecordOnce() {
@@ -393,6 +474,48 @@ func (s *RunTestSuite) TestAKeyRepeatedInsideOneRecordCountsTheRecordOnce() {
 	report := s.run(claude, path)
 
 	s.Require().Equal(1, s.newKey(report, "message.content[].x").Count)
+}
+
+func (s *RunTestSuite) TestAKeyOfDifferentTypesInsideOneRecordIsOneRowThatListsEachType() {
+	numeric := object(member("type", str("text")), member("apiErrorStatus", "429"))
+	textual := object(member("type", str("text")), member("apiErrorStatus", str("overloaded")))
+	path := s.write("a.jsonl", claudeRecord("assistant", claudeVersion,
+		member("message", object(member("content", "["+numeric+","+textual+"]")))))
+
+	report := s.run(claude, path)
+
+	row := s.newKey(report, "message.content[].apiErrorStatus")
+	s.Require().Equal(1, row.Count)
+	s.Require().Equal([]string{"number", "string"}, row.Observed)
+	s.Require().Equal(&infer.Location{File: path, Line: 1}, row.First)
+}
+
+func (s *RunTestSuite) TestATypeMismatchOfDifferentTypesInsideOneRecordIsOneRowThatListsEachType() {
+	asNumber := object(member("type", "5"))
+	asBool := object(member("type", "true"))
+	path := s.write("a.jsonl", claudeRecord("assistant", claudeVersion,
+		member("message", object(member("content", "["+asNumber+","+asBool+"]")))))
+
+	report := s.run(claude, path)
+
+	row := s.one(report, infer.KindTypeMismatch)
+	s.Require().Equal(1, row.Count)
+	s.Require().Equal([]string{"boolean", "number"}, row.Observed)
+}
+
+func (s *RunTestSuite) TestAKeyOfDifferentTypesInTwoRecordsCountsBothRecords() {
+	numeric := object(member("type", str("text")), member("apiErrorStatus", "429"))
+	textual := object(member("type", str("text")), member("apiErrorStatus", str("overloaded")))
+	path := s.write("a.jsonl",
+		claudeRecord("assistant", claudeVersion, member("message", object(member("content", "["+numeric+","+textual+"]")))),
+		claudeRecord("assistant", claudeVersion, member("message", object(member("content", "["+textual+"]")))),
+	)
+
+	report := s.run(claude, path)
+
+	row := s.newKey(report, "message.content[].apiErrorStatus")
+	s.Require().Equal(2, row.Count)
+	s.Require().Equal([]string{"number", "string"}, row.Observed)
 }
 
 func (s *RunTestSuite) TestATypeMismatchRepeatedInsideOneRecordCountsTheRecordOnce() {

@@ -282,6 +282,7 @@ var scalarLiterals = []string{
 	`0`, `-0`, `1`, `-1`, `1.0`, `1e3`, `1E3`, `1.5`, `10E-1`, `0.5e1`,
 	`9223372036854775807`, `9223372036854775808`, `-9223372036854775808`,
 	`1e19`, `-1e19`, `18446744073709551615`,
+	`0.000000000000000000001e21`, `1e20`, `100e-2`, `0e99999999999`, `"1E+2"`,
 	`"12"`, `"12x"`, `" 12"`, `"12 "`, `""`, `"1e3"`, `"1.0"`, `"1.5"`, `"0x10"`, `"-0"`, `"x"`,
 	`true`, `false`, `null`, `[]`, `[1]`, `{}`,
 }
@@ -289,6 +290,7 @@ var scalarLiterals = []string{
 func (s *CheckTestSuite) TestTypeMismatchesAgreeWithWhatProtoJSONRejects() {
 	user := func() proto.Message { return &claudev1.UserRecord{} }
 	assistant := func() proto.Message { return &claudev1.AssistantRecord{} }
+	costState := func() proto.Message { return &claudev1.CostStateRecord{} }
 	sessionMeta := func() proto.Message { return &codexv1.SessionMetaLine{} }
 	turnContext := func() proto.Message { return &codexv1.TurnContextLine{} }
 	const (
@@ -299,7 +301,12 @@ func (s *CheckTestSuite) TestTypeMismatchesAgreeWithWhatProtoJSONRejects() {
 		turnPrefix      = `{"type":"turn_context",`
 	)
 	extremes := []string{`1e400`}
+	doubles := []string{
+		`1e400`, `"1e400"`, `1e-400`, `"1e-400"`, `"Infinity"`, `"-Infinity"`, `"NaN"`,
+		`"inf"`, `"Inf"`, `"nan"`, `"+1.5"`, `" 1.5"`, `"1.5 "`,
+	}
 	cases := []agreementCase{
+		{name: "totalCostUSD", vendor: claude, before: []string{claudeRecord("user", claudeVersion)}, prefix: `{"type":"cost-state",`, suffix: `}`, literal: `"totalCostUSD":%s`, record: costState, values: doubles},
 		{name: "isMeta", vendor: claude, prefix: userPrefix, suffix: `}`, literal: `"isMeta":%s`, record: user},
 		{name: "sentAtMs", vendor: claude, prefix: userPrefix, suffix: `}`, literal: `"sentAtMs":%s`, record: user, values: extremes},
 		{name: "cwd", vendor: claude, prefix: userPrefix, suffix: `}`, literal: `"cwd":%s`, record: user},
@@ -332,6 +339,7 @@ func (s *CheckTestSuite) TestTypeMismatchesAgreeWithWhatProtoJSONRejects() {
 				mismatches := ofKind(report, infer.KindTypeMismatch)
 				s.Require().Empty(ofKind(report, infer.KindNewKey), "the case must not carry a key the schema lacks")
 				s.Require().Empty(ofKind(report, infer.KindUnresolvedVersion))
+				s.Require().Empty(ofKind(report, infer.KindUnknownRecordType), "the case must reach the record's message")
 				s.Require().Equal(rejected, len(mismatches) > 0, "protojson rejects: %t, mismatches: %v, line: %s", rejected, mismatches, line)
 			})
 		}

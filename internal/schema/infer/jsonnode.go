@@ -86,7 +86,7 @@ func parseLine(line []byte) (*node, error) {
 	dec.UseNumber()
 	value, err := decodeValue(dec, 0)
 	if err != nil {
-		return nil, err
+		return nil, asTooDeep(err)
 	}
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		if err == nil {
@@ -95,6 +95,15 @@ func parseLine(line []byte) (*node, error) {
 		return nil, err
 	}
 	return value, nil
+}
+
+// asTooDeep maps encoding/json's own nesting limit, which it reports only through the message of a SyntaxError.
+func asTooDeep(err error) error {
+	var syntax *json.SyntaxError
+	if errors.As(err, &syntax) && strings.Contains(syntax.Error(), "exceeded max depth") {
+		return errTooDeep
+	}
+	return err
 }
 
 func decodeValue(dec *json.Decoder, depth int) (*node, error) {

@@ -44,8 +44,41 @@ func (v version) compare(other version) int {
 	case other.prerelease == "":
 		return -1
 	default:
-		return strings.Compare(v.prerelease, other.prerelease)
+		return comparePrerelease(v.prerelease, other.prerelease)
 	}
+}
+
+// comparePrerelease orders prerelease identifiers as SemVer 2.0.0 section 11 does.
+func comparePrerelease(a, b string) int {
+	idsA, idsB := strings.Split(a, "."), strings.Split(b, ".")
+	for i := range min(len(idsA), len(idsB)) {
+		if c := compareIdentifier(idsA[i], idsB[i]); c != 0 {
+			return c
+		}
+	}
+	return cmp.Compare(len(idsA), len(idsB))
+}
+
+func compareIdentifier(a, b string) int {
+	numericA, numericB := isNumericIdentifier(a), isNumericIdentifier(b)
+	switch {
+	case numericA && numericB:
+		a, b = strings.TrimLeft(a, "0"), strings.TrimLeft(b, "0")
+		if c := cmp.Compare(len(a), len(b)); c != 0 {
+			return c
+		}
+		return strings.Compare(a, b)
+	case numericA:
+		return -1
+	case numericB:
+		return 1
+	default:
+		return strings.Compare(a, b)
+	}
+}
+
+func isNumericIdentifier(id string) bool {
+	return id != "" && strings.Trim(id, "0123456789") == ""
 }
 
 func partAt(parts []uint64, i int) uint64 {

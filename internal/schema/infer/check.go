@@ -131,6 +131,8 @@ func (c *recordCheck) messageValue(desc protoreflect.MessageDescriptor, value *n
 	case name == valueMessage:
 		return
 	case value.kind == jsonNull:
+		// Only a list element or a map value reaches here as null, and protojson refuses it.
+		ok = false
 	case name == structMessage, name == anyMessage:
 		ok = value.kind == jsonObject
 	case name == listValueMessage:

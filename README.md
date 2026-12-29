@@ -85,11 +85,13 @@ drafts the proto for what is new. It only reads the logs.
 ergaleia schema infer [--json] [--draft] <claude|codex> <path>...
 ```
 
-Each path is a log file, or a directory searched for the vendor's logs: `<session>.jsonl` and
-`subagents/agent-*.jsonl` for Claude Code (`~/.claude/projects`), `rollout-*.jsonl` for Codex
-(`$CODEX_HOME/sessions`). In a directory, a log that is a symbolic link is read through it, and
-skipped when its target does not exist; a named path that does not exist is an error. Flags come
-before the vendor.
+Each path is a log file, or a directory searched at any depth for files named as the vendor's
+logs: `<uuid>.jsonl` and `agent-*.jsonl` for Claude Code (`~/.claude/projects`), so
+`workflows/*/journal.jsonl` is not read, and `rollout-*.jsonl` for Codex (`$CODEX_HOME/sessions`).
+A directory named through a symbolic link is searched. In a directory, a log that is a symbolic
+link is read through it, and skipped when its target does not exist; a named path that does not
+exist is an error. A file reached more than once, through a directory or by name, is read once.
+Flags come before the vendor.
 
 Each record is matched to a schema revision through the schema catalogue: the vendor's entry with
 the greatest application version not above the record's, provided that entry reads later
@@ -118,7 +120,9 @@ never other record content. `--json` prints the same report as JSON.
 `--draft` adds, after the report, a draft message for each unknown record type, with its `record`
 option and fields inferred from the records (`string`, `bool`, `int64`, `double`, nested messages
 for objects, repeated fields for arrays, `google.protobuf.Value` where the type varies,
-`google.protobuf.Struct` for objects whose keys look like ids rather than names), and for
+`google.protobuf.Struct` for nested objects whose keys look like ids rather than names), and for
 each message with new keys the field lines to append, numbered after its highest field number.
+A top-level key that is not a field name is left out of the draft message and named in a
+`// not drafted` comment inside it.
 
 Exit status is 0 without drift, 1 when there is drift, and 2 on a usage or I/O error.

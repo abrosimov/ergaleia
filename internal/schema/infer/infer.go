@@ -32,17 +32,21 @@ type vendorSpec struct {
 	logFile     *regexp.Regexp
 }
 
-var vendors = []vendorSpec{
-	{
-		name:        "claude",
-		versionPath: []string{"version"},
-		logFile:     regexp.MustCompile(`^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|agent-.+)\.jsonl$`),
-	},
-	{
-		name:        "codex",
-		versionPath: []string{"payload", "cli_version"},
-		logFile:     regexp.MustCompile(`^rollout-.+\.jsonl$`),
-	},
+var vendors []vendorSpec
+
+func init() {
+	vendors = []vendorSpec{
+		{
+			name:        "claude",
+			versionPath: []string{"version"},
+			logFile:     regexp.MustCompile(`^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|agent-.+)\.jsonl$`),
+		},
+		{
+			name:        "codex",
+			versionPath: []string{"payload", "cli_version"},
+			logFile:     regexp.MustCompile(`^rollout-.+\.jsonl$`),
+		},
+	}
 }
 
 var ErrUnknownVendor = errors.New("unknown vendor")
@@ -97,36 +101,74 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 }
 
 func collectFiles(paths []string, logFile *regexp.Regexp) ([]string, error) {
-	var files []string
+	set := &fileSet{seen: map[string]bool{}}
 	for _, path := range paths {
 		info, err := os.Stat(path)
 		if err != nil {
 			return nil, fmt.Errorf("reading the logs: %w", err)
 		}
 		if !info.IsDir() {
-			files = append(files, path)
+			if err := set.add(path); err != nil {
+				return nil, fmt.Errorf("reading the logs: %w", err)
+			}
 			continue
 		}
-		err = filepath.WalkDir(path, func(p string, entry fs.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-			if entry.IsDir() || !logFile.MatchString(entry.Name()) {
-				return nil
-			}
-			if entry.Type()&fs.ModeSymlink != 0 {
-				if _, err := os.Stat(p); errors.Is(err, fs.ErrNotExist) {
-					return nil
-				}
-			}
-			files = append(files, p)
-			return nil
-		})
-		if err != nil {
+		if err := set.walk(path, logFile); err != nil {
 			return nil, fmt.Errorf("walking the logs: %w", err)
 		}
 	}
-	return files, nil
+	return set.files, nil
+}
+
+type fileSet struct {
+	files []string
+	seen  map[string]bool
+}
+
+func (s *fileSet) add(path string) error {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return fmt.Errorf("resolving %s: %w", path, err)
+	}
+	resolved, err = filepath.Abs(resolved)
+	if err != nil {
+		return fmt.Errorf("resolving %s: %w", path, err)
+	}
+	if !s.seen[resolved] {
+		s.seen[resolved] = true
+		s.files = append(s.files, path)
+	}
+	return nil
+}
+
+// WalkDir does not descend into a root that is a link, so the walk starts at its target and names logs under dir.
+func (s *fileSet) walk(dir string, logFile *regexp.Regexp) error {
+	root, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return fmt.Errorf("resolving %s: %w", dir, err)
+	}
+	return filepath.WalkDir(root, func(p string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() || !logFile.MatchString(entry.Name()) {
+			return nil
+		}
+		if entry.Type()&fs.ModeSymlink != 0 {
+			_, statErr := os.Stat(p)
+			switch {
+			case errors.Is(statErr, fs.ErrNotExist):
+				return nil
+			case statErr != nil:
+				return statErr
+			}
+		}
+		rel, err := filepath.Rel(root, p)
+		if err != nil {
+			return fmt.Errorf("naming %s under %s: %w", p, dir, err)
+		}
+		return s.add(filepath.Join(dir, rel))
+	})
 }
 
 type typeStats struct {
@@ -323,7 +365,7 @@ func (a *analysis) unknownRecord(state *revisionState, appVersion string, record
 	}
 	unknown.count++
 	if a.draft {
-		unknown.shape.add(record)
+		unknown.shape.addRecord(record)
 	}
 }
 

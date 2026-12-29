@@ -16,14 +16,19 @@ const (
 	protoValue     = "google.protobuf.Value"
 	protoStruct    = "google.protobuf.Struct"
 	protoListValue = "google.protobuf.ListValue"
-	// An object with more keys, or with a key that is not a name, is taken for a map and drafted as a Struct.
+	// Below the top level, an object with more keys, or with a key that is not a name, is taken for a map and
+	// drafted as a Struct; at the top level such keys are skipped.
 	maxDraftFields = 256
 	// A key with this many digits is taken for an id, such as a tool-use id, not a name.
 	idDigits     = 4
 	recordOption = "ergaleia.logformat.v1.record"
 )
 
-var nameKey = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_-]*$`)
+var nameKey *regexp.Regexp
+
+func init() {
+	nameKey = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_-]*$`)
+}
 
 func isFieldKey(key string) bool {
 	digits := 0
@@ -41,6 +46,7 @@ type shape struct {
 	open       bool
 	fields     map[string]*shape
 	elem       *shape
+	skipped    map[string]string
 }
 
 func kindBit(k jsonKind) uint8 {
@@ -70,21 +76,46 @@ func (s *shape) addMembers(members []member) {
 	if s.open {
 		return
 	}
-	if s.fields == nil {
-		s.fields = map[string]*shape{}
-	}
 	for _, m := range members {
-		field, ok := s.fields[m.key]
-		if !ok {
-			if !isFieldKey(m.key) || len(s.fields) >= maxDraftFields {
-				s.open, s.fields = true, nil
-				return
-			}
-			field = &shape{}
-			s.fields[m.key] = field
+		if reason := s.addMember(m); reason != "" {
+			s.open, s.fields = true, nil
+			return
 		}
-		field.add(m.value)
 	}
+}
+
+func (s *shape) addRecord(record *node) {
+	s.kinds |= kindBit(record.kind)
+	for _, m := range record.members {
+		reason := s.addMember(m)
+		if reason == "" {
+			continue
+		}
+		if s.skipped == nil {
+			s.skipped = map[string]string{}
+		}
+		s.skipped[m.key] = reason
+	}
+}
+
+// addMember returns why the key cannot become a field, or "" once its value is added.
+func (s *shape) addMember(m member) string {
+	field, ok := s.fields[m.key]
+	if !ok {
+		switch {
+		case !isFieldKey(m.key):
+			return "is not a field name"
+		case len(s.fields) >= maxDraftFields:
+			return fmt.Sprintf("is past the limit of %d fields", maxDraftFields)
+		}
+		if s.fields == nil {
+			s.fields = map[string]*shape{}
+		}
+		field = &shape{}
+		s.fields[m.key] = field
+	}
+	field.add(m.value)
+	return ""
 }
 
 type protoType struct {
@@ -179,6 +210,9 @@ func (d *drafter) unknownType(recordType string, unknown *unknownType) {
 		d.out.WriteString("    ]\n")
 	}
 	d.out.WriteString("  };\n\n")
+	for _, key := range slices.Sorted(maps.Keys(unknown.shape.skipped)) {
+		fmt.Fprintf(d.out, "  // not drafted: key %q %s\n", key, unknown.shape.skipped[key])
+	}
 	d.fields(name, unknown.shape, nil, 1)
 	d.out.WriteString("}\n\n")
 	d.flushPending()

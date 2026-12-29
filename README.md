@@ -87,7 +87,9 @@ ergaleia schema infer [--json] [--draft] <claude|codex> <path>...
 
 Each path is a log file, or a directory searched for the vendor's logs: `<session>.jsonl` and
 `subagents/agent-*.jsonl` for Claude Code (`~/.claude/projects`), `rollout-*.jsonl` for Codex
-(`$CODEX_HOME/sessions`). Flags come before the vendor.
+(`$CODEX_HOME/sessions`). In a directory, a log that is a symbolic link is read through it, and
+skipped when its target does not exist; a named path that does not exist is an error. Flags come
+before the vendor.
 
 Each record is matched to a schema revision through the schema catalogue: the vendor's entry with
 the greatest application version not above the record's, provided that entry reads later
@@ -99,11 +101,11 @@ satisfies.
 
 | Finding | Meaning | Drift |
 |---|---|---|
-| `invalid json` | A line is not JSON, or not a JSON object | yes |
+| `invalid json` | A line is not JSON, not a JSON object, or nested deeper than 10000 levels | yes |
 | `unresolved version` | The record has no version, or the catalogue has no revision for it | yes |
-| `unknown record type` | No message's discriminators match; named by the values at the discriminator keys, e.g. `type=event_msg,payload.type=foo` | yes |
+| `unknown record type` | No message's discriminators match; named by the values at the discriminator keys, e.g. `type=event_msg,payload.type=foo`, or `(none)` without a type | yes |
 | `new key` | An object key that no field has as its JSON name; `google.protobuf.Struct`, `ListValue` and `Value` fields are not looked into | yes |
-| `type mismatch` | A JSON type the field would not decode from as proto-JSON; a null field value is always accepted | yes |
+| `type mismatch` | A JSON value the field would not decode from as proto-JSON, such as a boolean for a number or an integer out of the field's range; a null field value is always accepted | yes |
 | `record type never seen` | A message no record matched | no |
 | `field never seen` | A field no record of its type carried | no |
 

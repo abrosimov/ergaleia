@@ -1,7 +1,8 @@
 package infer
 
 import (
-	"math"
+	"encoding/base64"
+	"encoding/json"
 	"strconv"
 	"strings"
 
@@ -11,6 +12,8 @@ import (
 const (
 	listMarker = "[]"
 	mapMarker  = "{}"
+	// The decimal digits of the largest uint64.
+	maxIntegerDigits = 20
 )
 
 const (
@@ -47,10 +50,11 @@ type recordCheck struct {
 	appVersion string
 	record     *recordMessage
 	at         *Location
+	reported   map[findingKey]bool
 }
 
 func (c *recordCheck) finding(kind Kind, keyPath, detail string, observed jsonKind) {
-	c.analysis.findings.add(findingKey{
+	key := findingKey{
 		kind:       kind,
 		appVersion: c.appVersion,
 		revision:   c.state.rev.name,
@@ -58,7 +62,16 @@ func (c *recordCheck) finding(kind Kind, keyPath, detail string, observed jsonKi
 		message:    string(c.record.desc.Name()),
 		keyPath:    keyPath,
 		detail:     detail,
-	}, c.at, observed.String())
+	}
+	if c.reported[key] {
+		c.analysis.findings.observe(key, observed.String())
+		return
+	}
+	if c.reported == nil {
+		c.reported = map[findingKey]bool{}
+	}
+	c.reported[key] = true
+	c.analysis.findings.add(key, c.at, observed.String())
 }
 
 func (c *recordCheck) message(desc protoreflect.MessageDescriptor, object *node, path string) {
@@ -143,8 +156,10 @@ func scalarAccepts(field protoreflect.FieldDescriptor, value *node) bool {
 	switch field.Kind() {
 	case protoreflect.BoolKind:
 		return value.kind == jsonBool
-	case protoreflect.StringKind, protoreflect.BytesKind:
+	case protoreflect.StringKind:
 		return value.kind == jsonString
+	case protoreflect.BytesKind:
+		return isBase64(value)
 	case protoreflect.Int32Kind, protoreflect.Sint32Kind, protoreflect.Sfixed32Kind:
 		return isInteger(value, 32, true)
 	case protoreflect.Int64Kind, protoreflect.Sint64Kind, protoreflect.Sfixed64Kind:
@@ -153,57 +168,121 @@ func scalarAccepts(field protoreflect.FieldDescriptor, value *node) bool {
 		return isInteger(value, 32, false)
 	case protoreflect.Uint64Kind, protoreflect.Fixed64Kind:
 		return isInteger(value, 64, false)
-	case protoreflect.FloatKind, protoreflect.DoubleKind:
-		return isFloat(value)
+	case protoreflect.FloatKind:
+		return isFloat(value, 32)
+	case protoreflect.DoubleKind:
+		return isFloat(value, 64)
 	case protoreflect.EnumKind:
-		return value.kind == jsonString || isInteger(value, 32, true)
+		if value.kind == jsonString {
+			return field.Enum().Values().ByName(protoreflect.Name(value.text)) != nil
+		}
+		return value.kind == jsonNumber && isInteger(value, 32, true)
 	default:
 		return false
 	}
 }
 
-// isInteger accepts what protojson accepts for an integer field: a JSON number or a string holding one, whose value is
-// integral and fits the field.
 func isInteger(value *node, bits int, signed bool) bool {
-	if value.kind != jsonNumber && value.kind != jsonString {
+	literal, ok := numberLiteral(value)
+	if !ok {
 		return false
 	}
-	text := value.text
-	if value.kind == jsonString && strings.TrimSpace(text) != text {
+	digits, ok := integerDigits(literal)
+	if !ok {
 		return false
 	}
+	var err error
 	if signed {
-		if _, err := strconv.ParseInt(text, 10, bits); err == nil {
-			return true
-		}
-	} else if _, err := strconv.ParseUint(text, 10, bits); err == nil {
-		return true
+		_, err = strconv.ParseInt(digits, 10, bits)
+	} else {
+		_, err = strconv.ParseUint(digits, 10, bits)
 	}
-	f, err := strconv.ParseFloat(text, 64)
-	if err != nil || math.IsInf(f, 0) || math.IsNaN(f) || f != math.Trunc(f) {
-		return false
-	}
-	limit := math.Ldexp(1, bits)
-	if signed {
-		return f >= -limit/2 && f < limit/2
-	}
-	return f >= 0 && f < limit
+	return err == nil
 }
 
-func isFloat(value *node) bool {
-	switch value.kind {
-	case jsonNumber:
-		return true
-	case jsonString:
+func isFloat(value *node, bits int) bool {
+	if value.kind == jsonString {
 		switch value.text {
 		case "NaN", "Infinity", "-Infinity":
 			return true
 		}
-		f, err := strconv.ParseFloat(value.text, 64)
-		return err == nil && !math.IsInf(f, 0) && !math.IsNaN(f)
-	default:
+	}
+	literal, ok := numberLiteral(value)
+	if !ok {
 		return false
 	}
+	_, err := strconv.ParseFloat(literal, bits)
+	return err == nil
+}
+
+func isBase64(value *node) bool {
+	if value.kind != jsonString {
+		return false
+	}
+	enc := base64.StdEncoding
+	if strings.ContainsAny(value.text, "-_") {
+		enc = base64.URLEncoding
+	}
+	if len(value.text)%4 != 0 {
+		enc = enc.WithPadding(base64.NoPadding)
+	}
+	_, err := enc.DecodeString(value.text)
+	return err == nil
+}
+
+// numberLiteral returns a JSON number, or a string that holds exactly one JSON number literal, as protojson reads both.
+func numberLiteral(value *node) (string, bool) {
+	switch value.kind {
+	case jsonNumber:
+		return value.text, true
+	case jsonString:
+		s := value.text
+		isNumber := s != "" && (s[0] == '-' || '0' <= s[0] && s[0] <= '9') && strings.TrimSpace(s) == s && json.Valid([]byte(s))
+		return s, isNumber
+	default:
+		return "", false
+	}
+}
+
+// integerDigits rewrites a JSON number literal as plain decimal digits by protojson's rules, which also refuse a
+// literal that would need more than maxIntegerDigits digits or an exponent beyond int32.
+func integerDigits(literal string) (string, bool) {
+	unsigned, negative := strings.CutPrefix(literal, "-")
+	var exponentText string
+	if i := strings.IndexAny(unsigned, "eE"); i >= 0 {
+		unsigned, exponentText = unsigned[:i], unsigned[i+1:]
+	}
+	whole, fraction, _ := strings.Cut(unsigned, ".")
+	whole = strings.TrimPrefix(whole, "0")
+	fraction = strings.TrimRight(fraction, "0")
+	if whole == "" && fraction == "" {
+		return "0", true
+	}
+	exponent := 0
+	if exponentText != "" {
+		e, err := strconv.ParseInt(exponentText, 10, 32)
+		if err != nil {
+			return "", false
+		}
+		exponent = int(e)
+	}
+	var digits string
+	if exponent >= 0 {
+		if len(fraction) > exponent || len(whole)+exponent > maxIntegerDigits {
+			return "", false
+		}
+		digits = whole + fraction + strings.Repeat("0", exponent-len(fraction))
+	} else {
+		point := len(whole) + exponent
+		if fraction != "" || point < 0 || strings.Trim(whole[point:], "0") != "" {
+			return "", false
+		}
+		digits = whole[:point]
+	}
+	if negative {
+		return "-" + digits, true
+	}
+	return digits, true
 }
 
 func describeField(field protoreflect.FieldDescriptor) string {

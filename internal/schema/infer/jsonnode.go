@@ -73,12 +73,18 @@ func (n *node) stringAt(path []string) (string, bool) {
 	return current.text, true
 }
 
-var errTrailingData = errors.New("data after the JSON value")
+// maxNesting bounds the decoder's recursion, and so the recursion of every later walk over a node.
+const maxNesting = 10_000
+
+var (
+	errTrailingData = errors.New("data after the JSON value")
+	errTooDeep      = fmt.Errorf("nested deeper than %d levels", maxNesting)
+)
 
 func parseLine(line []byte) (*node, error) {
 	dec := json.NewDecoder(bytes.NewReader(line))
 	dec.UseNumber()
-	value, err := decodeValue(dec)
+	value, err := decodeValue(dec, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -91,18 +97,21 @@ func parseLine(line []byte) (*node, error) {
 	return value, nil
 }
 
-func decodeValue(dec *json.Decoder) (*node, error) {
+func decodeValue(dec *json.Decoder, depth int) (*node, error) {
 	tok, err := dec.Token()
 	if err != nil {
 		return nil, err
 	}
 	switch t := tok.(type) {
 	case json.Delim:
+		if depth >= maxNesting {
+			return nil, errTooDeep
+		}
 		switch t {
 		case '{':
-			return decodeObject(dec)
+			return decodeObject(dec, depth+1)
 		case '[':
-			return decodeArray(dec)
+			return decodeArray(dec, depth+1)
 		default:
 			return nil, fmt.Errorf("unexpected %q", rune(t))
 		}
@@ -119,7 +128,7 @@ func decodeValue(dec *json.Decoder) (*node, error) {
 	}
 }
 
-func decodeObject(dec *json.Decoder) (*node, error) {
+func decodeObject(dec *json.Decoder, depth int) (*node, error) {
 	object := &node{kind: jsonObject}
 	for dec.More() {
 		tok, err := dec.Token()
@@ -130,7 +139,7 @@ func decodeObject(dec *json.Decoder) (*node, error) {
 		if !ok {
 			return nil, fmt.Errorf("object key of type %T", tok)
 		}
-		value, err := decodeValue(dec)
+		value, err := decodeValue(dec, depth)
 		if err != nil {
 			return nil, err
 		}
@@ -142,10 +151,10 @@ func decodeObject(dec *json.Decoder) (*node, error) {
 	return object, nil
 }
 
-func decodeArray(dec *json.Decoder) (*node, error) {
+func decodeArray(dec *json.Decoder, depth int) (*node, error) {
 	array := &node{kind: jsonArray}
 	for dec.More() {
-		value, err := decodeValue(dec)
+		value, err := decodeValue(dec, depth)
 		if err != nil {
 			return nil, err
 		}

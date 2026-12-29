@@ -111,9 +111,15 @@ func collectFiles(paths []string, logFile *regexp.Regexp) ([]string, error) {
 			if err != nil {
 				return err
 			}
-			if !entry.IsDir() && logFile.MatchString(entry.Name()) {
-				files = append(files, p)
+			if entry.IsDir() || !logFile.MatchString(entry.Name()) {
+				return nil
 			}
+			if entry.Type()&fs.ModeSymlink != 0 {
+				if _, err := os.Stat(p); errors.Is(err, fs.ErrNotExist) {
+					return nil
+				}
+			}
+			files = append(files, p)
 			return nil
 		})
 		if err != nil {
@@ -230,6 +236,9 @@ func (a *analysis) analyseLine(scan *fileScan, number int, line []byte) {
 	at := &Location{File: scan.path, Line: number}
 	record, err := parseLine(line)
 	switch {
+	case errors.Is(err, errTooDeep):
+		a.findings.add(findingKey{kind: KindInvalidJSON, detail: errTooDeep.Error(), file: scan.path}, at, "")
+		return
 	case err != nil:
 		a.findings.add(findingKey{kind: KindInvalidJSON, detail: "not valid JSON", file: scan.path}, at, "")
 		return

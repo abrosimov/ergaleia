@@ -142,15 +142,20 @@ func matches(record *node, discriminators []discriminator) bool {
 }
 
 // unknownDiscriminators names a record no message matches by the values at the key paths that select among the messages
-// agreeing with the values already taken, so a new top-level type is not split by the subtypes of other types.
+// agreeing with the values already taken, so a new top-level type is not split by the subtypes of other types. It stops
+// at the first such key path without a value, so a record without a type is not named after its subtype.
 func (r *revision) unknownDiscriminators(record *node) []discriminator {
 	var taken []discriminator
 	for _, keyPath := range r.keyPaths {
+		if !r.selectsAmong(taken, keyPath) {
+			continue
+		}
 		keys := strings.Split(keyPath, ".")
 		value, ok := record.stringAt(keys)
-		if ok && r.selectsAmong(taken, keyPath) {
-			taken = append(taken, discriminator{keyPath: keyPath, keys: keys, value: value})
+		if !ok {
+			break
 		}
+		taken = append(taken, discriminator{keyPath: keyPath, keys: keys, value: value})
 	}
 	return taken
 }

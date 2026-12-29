@@ -179,6 +179,12 @@ func (a *aggregator) add(key findingKey, at *Location, observed string) {
 	}
 }
 
+func (a *aggregator) observe(key findingKey, observed string) {
+	if entry, ok := a.findings[key]; ok && observed != "" {
+		entry.observed[observed] = true
+	}
+}
+
 func (a *aggregator) put(key findingKey, count int) {
 	a.findings[key] = &aggregate{count: count}
 }

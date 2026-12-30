@@ -1,10 +1,12 @@
 package agy_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"os"
@@ -20,6 +22,8 @@ import (
 	"github.com/stretchr/testify/suite"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/reflect/protoregistry"
 	"google.golang.org/protobuf/types/known/anypb"
 
 	// Registers the pure-Go SQLite driver as "sqlite".
@@ -45,12 +49,24 @@ const (
 	completedInteractionField     = protowire.Number(147)
 	stepGenerationVersionField    = protowire.Number(21)
 	nonStandardCreditReasonsField = protowire.Number(18)
+	nestingDepthField             = protowire.Number(17)
+
+	stepMetadataMessage       = "antigravity.v1_6_4.exa.cortex_pb.CortexStepMetadata"
+	trajectoryMetadataMessage = "antigravity.v1_6_4.exa.cortex_pb.CortexTrajectoryMetadata"
+	stepTypeEnum              = "antigravity.v1_6_4.exa.cortex_pb.CortexStepType"
+	sensitivityLevelEnum      = "antigravity.v1_6_4.exa.cortex_pb.SensitivityLevel"
+	creditReasonEnum          = "antigravity.v1_6_4.exa.cortex_pb.CortexStepCreditReason"
+	interactionModeEnum       = "antigravity.v1_6_4.exa.cortex_pb.InteractionMode"
 
 	createSteps = `CREATE TABLE steps (
 		idx INTEGER PRIMARY KEY,
 		step_format INTEGER NOT NULL DEFAULT 0,
 		step_payload BLOB,
 		step_type INTEGER
+	)`
+	createMetadata = `CREATE TABLE trajectory_metadata_blob (
+		id TEXT PRIMARY KEY,
+		data BLOB
 	)`
 	rowsToCancelWithin = 5
 )
@@ -119,6 +135,34 @@ func (s *AgyTestSuite) conversationIn(dir, name string, steps ...step) string {
 
 func (s *AgyTestSuite) conversation(name string, steps ...step) string {
 	return s.conversationIn(s.dir, name, steps...)
+}
+
+type metadataRow struct {
+	id   string
+	data []byte
+	null bool
+}
+
+func (s *AgyTestSuite) withMetadata(path string, rows ...metadataRow) string {
+	db, err := sql.Open("sqlite", path)
+	s.Require().NoError(err)
+	db.SetMaxOpenConns(1)
+	_, err = db.Exec(createMetadata)
+	s.Require().NoError(err)
+	for _, row := range rows {
+		if row.null {
+			_, err = db.Exec("INSERT INTO trajectory_metadata_blob (id, data) VALUES (?, NULL)", row.id)
+		} else {
+			_, err = db.Exec("INSERT INTO trajectory_metadata_blob (id, data) VALUES (?, ?)", row.id, row.data)
+		}
+		s.Require().NoError(err)
+	}
+	s.Require().NoError(db.Close())
+	return path
+}
+
+func (s *AgyTestSuite) conversationWithMetadata(steps []step, rows ...metadataRow) string {
+	return s.withMetadata(s.conversation(conversationID+".db", steps...), rows...)
 }
 
 func (s *AgyTestSuite) walConversation(dir string, steps ...step) string {
@@ -1233,7 +1277,7 @@ func (s *AgyTestSuite) TestANestedScalarEncodedWithAnotherWireTypeIsATypeMismatc
 }
 
 func (s *AgyTestSuite) TestDecoderRegressionAValidPackedRepeatedScalarFieldIsNotATypeMismatch() {
-	reasons := protowire.AppendVarint(protowire.AppendVarint(nil, 1), 2)
+	reasons := protowire.AppendVarint(protowire.AppendVarint(nil, 1), 0)
 	packed := protowire.AppendBytes(protowire.AppendTag(nil, nonStandardCreditReasonsField, protowire.BytesType), reasons)
 	path := s.conversation(conversationID+".db", inSequence(stepWithMetadata(packed))...)
 
@@ -1258,6 +1302,519 @@ func (s *AgyTestSuite) TestTheSameMismatchTwiceInOneStepCountsOnceAndEveryWireTy
 	s.Require().Equal(2, row.Count)
 	s.Require().Equal([]string{"bytes", "fixed32"}, row.Observed)
 	s.Require().Equal(&infer.Location{File: path, Line: 1}, row.First)
+}
+
+func (s *AgyTestSuite) requireUndeclared(enum string, numbers []string) {
+	found, err := protoregistry.GlobalTypes.FindEnumByName(protoreflect.FullName(enum))
+	s.Require().NoError(err)
+	for _, number := range numbers {
+		parsed, err := strconv.ParseInt(number, 10, 32)
+		s.Require().NoError(err)
+		s.Require().Nil(found.Descriptor().Values().ByNumber(protoreflect.EnumNumber(parsed)),
+			"%s declares %s, so a record carrying it is not drift", enum, number)
+	}
+}
+
+func (s *AgyTestSuite) TestAnUndeclaredEnumNumberIsOneRowAtItsFieldNamingTheHoldingMessageTheEnumAndTheNumber() {
+	cases := []struct {
+		name     string
+		payload  []byte
+		message  string
+		keyPath  string
+		enum     string
+		observed []string
+	}{
+		{
+			name:     "a singular enum of the step",
+			payload:  marshalStep(&geminicoder.Step{Type: cortexpb.CortexStepType(12345)}),
+			message:  stepMessage,
+			keyPath:  "type",
+			enum:     stepTypeEnum,
+			observed: []string{"12345"},
+		},
+		{
+			name:     "a singular enum of a nested message",
+			payload:  marshalStep(&geminicoder.Step{Metadata: &cortexpb.CortexStepMetadata{SensitivityLevel: cortexpb.SensitivityLevel(77)}}),
+			message:  stepMetadataMessage,
+			keyPath:  "metadata.sensitivity_level",
+			enum:     sensitivityLevelEnum,
+			observed: []string{"77"},
+		},
+		{
+			name:     "a negative number",
+			payload:  marshalStep(&geminicoder.Step{Metadata: &cortexpb.CortexStepMetadata{SensitivityLevel: cortexpb.SensitivityLevel(-1)}}),
+			message:  stepMetadataMessage,
+			keyPath:  "metadata.sensitivity_level",
+			enum:     sensitivityLevelEnum,
+			observed: []string{"-1"},
+		},
+		{
+			name: "a packed repeated enum, the declared elements left out",
+			payload: marshalStep(&geminicoder.Step{Metadata: &cortexpb.CortexStepMetadata{
+				NonStandardCreditReasons: []cortexpb.CortexStepCreditReason{1, 5},
+			}}),
+			message:  stepMetadataMessage,
+			keyPath:  "metadata.non_standard_credit_reasons[]",
+			enum:     creditReasonEnum,
+			observed: []string{"5"},
+		},
+		{
+			name:     "an unpacked repeated enum, the declared elements left out",
+			payload:  stepWithMetadata(unpackedCreditReasons(1, 5)),
+			message:  stepMetadataMessage,
+			keyPath:  "metadata.non_standard_credit_reasons[]",
+			enum:     creditReasonEnum,
+			observed: []string{"5"},
+		},
+	}
+	for _, tc := range cases {
+		s.Run(tc.name, func() {
+			s.requireUndeclared(tc.enum, tc.observed)
+			path := s.conversation(conversationID+".db", inSequence(tc.payload)...)
+
+			report := s.inferred(path)
+
+			s.Require().Len(report.Findings, 1, "findings: %+v", report.Findings)
+			row := s.one(report, infer.KindUnknownEnumValue)
+			s.Require().Equal(tc.message, row.Message)
+			s.Require().Equal(tc.keyPath, row.KeyPath)
+			s.Require().Equal(tc.enum, row.Detail)
+			s.Require().Equal(tc.observed, row.Observed)
+			s.Require().Equal(1, row.Count)
+			s.Require().True(row.Drift)
+			s.Require().Equal(assumedVersion, row.AppVersion)
+			s.Require().Equal(revision, row.Revision)
+			s.Require().Equal(&infer.Location{File: path, Line: 1}, row.First)
+			s.Require().True(report.Drift())
+		})
+	}
+}
+
+func (s *AgyTestSuite) TestADeclaredEnumNumberIsNotDrift() {
+	payload := marshalStep(&geminicoder.Step{
+		Status: cortexpb.CortexStepStatus_CORTEX_STEP_STATUS_DONE,
+		Metadata: &cortexpb.CortexStepMetadata{
+			SensitivityLevel:         cortexpb.SensitivityLevel_SENSITIVITY_LEVEL_RESTRICTED,
+			NonStandardCreditReasons: []cortexpb.CortexStepCreditReason{0, 1},
+		},
+	})
+	path := s.conversation(conversationID+".db", inSequence(payload)...)
+
+	report := s.inferred(path)
+
+	s.Require().Equal(1, report.Records)
+	s.Require().Empty(report.Findings)
+}
+
+func (s *AgyTestSuite) TestAnUndeclaredEnumNumberInsideAnAnyContinuesTheKeyPathThroughTheAny() {
+	cases := []struct {
+		name     string
+		payload  proto.Message
+		field    string
+		enum     string
+		observed []string
+	}{
+		{
+			name:     "a singular enum",
+			payload:  &cortexpb.CortexStepMetadata{SensitivityLevel: cortexpb.SensitivityLevel(77)},
+			field:    "sensitivity_level",
+			enum:     sensitivityLevelEnum,
+			observed: []string{"77"},
+		},
+		{
+			name:     "a repeated enum",
+			payload:  &cortexpb.CortexStepMetadata{NonStandardCreditReasons: []cortexpb.CortexStepCreditReason{1, 5}},
+			field:    "non_standard_credit_reasons[]",
+			enum:     creditReasonEnum,
+			observed: []string{"5"},
+		},
+	}
+	for _, holder := range anyHolders() {
+		for _, tc := range cases {
+			s.Run(holder.name+": "+tc.name, func() {
+				s.requireUndeclared(tc.enum, tc.observed)
+				path := s.conversation(conversationID+".db", inSequence(marshalStep(holder.holding(anyOf(tc.payload))))...)
+
+				report := s.inferred(path)
+
+				s.Require().Len(report.Findings, 1, "findings: %+v", report.Findings)
+				row := s.one(report, infer.KindUnknownEnumValue)
+				s.Require().Equal(holder.prefix+"."+tc.field, row.KeyPath)
+				s.Require().Equal(stepMetadataMessage, row.Message)
+				s.Require().Equal(tc.enum, row.Detail)
+				s.Require().Equal(tc.observed, row.Observed)
+				s.Require().Equal(1, row.Count)
+				s.Require().True(row.Drift)
+				s.Require().Equal(&infer.Location{File: path, Line: 1}, row.First)
+			})
+		}
+	}
+}
+
+func (s *AgyTestSuite) TestSeveralUndeclaredNumbersInOneFieldOfOneStepCountOnceAndEveryNumberIsObserved() {
+	cases := []struct {
+		name     string
+		payload  []byte
+		observed []string
+	}{
+		{
+			name: "packed",
+			payload: marshalStep(&geminicoder.Step{Metadata: &cortexpb.CortexStepMetadata{
+				NonStandardCreditReasons: []cortexpb.CortexStepCreditReason{10, 5},
+			}}),
+			observed: []string{"10", "5"},
+		},
+		{
+			name:     "unpacked",
+			payload:  stepWithMetadata(unpackedCreditReasons(10, 5)),
+			observed: []string{"10", "5"},
+		},
+		{
+			name:     "in two packed runs",
+			payload:  stepWithMetadata(append(packedCreditReasons(10), packedCreditReasons(5)...)),
+			observed: []string{"10", "5"},
+		},
+		{
+			name:     "the same number twice",
+			payload:  stepWithMetadata(unpackedCreditReasons(5, 5)),
+			observed: []string{"5"},
+		},
+	}
+	for _, tc := range cases {
+		s.Run(tc.name, func() {
+			s.requireUndeclared(creditReasonEnum, tc.observed)
+			path := s.conversation(conversationID+".db",
+				step{idx: 0, payload: tc.payload},
+				step{idx: 1, payload: cleanStep()},
+			)
+
+			report := s.inferred(path)
+
+			s.Require().Len(report.Findings, 1, "findings: %+v", report.Findings)
+			row := s.one(report, infer.KindUnknownEnumValue)
+			s.Require().Equal(1, row.Count)
+			s.Require().Equal(tc.observed, row.Observed)
+			s.Require().Equal(2, report.Records)
+		})
+	}
+}
+
+func (s *AgyTestSuite) TestTheSameFieldUndeclaredInTwoStepsCountsBothAndObservesEveryNumberFromFirstSeen() {
+	reasons := func(numbers ...cortexpb.CortexStepCreditReason) []byte {
+		return marshalStep(&geminicoder.Step{Metadata: &cortexpb.CortexStepMetadata{NonStandardCreditReasons: numbers}})
+	}
+	path := s.conversation(conversationID+".db",
+		step{idx: 0, payload: cleanStep()},
+		step{idx: 1, payload: reasons(5)},
+		step{idx: 2, payload: reasons(1)},
+		step{idx: 3, payload: reasons(10, 5)},
+	)
+
+	report := s.inferred(path)
+
+	s.Require().Len(report.Findings, 1, "findings: %+v", report.Findings)
+	row := s.one(report, infer.KindUnknownEnumValue)
+	s.Require().Equal(2, row.Count)
+	s.Require().Equal([]string{"10", "5"}, row.Observed)
+	s.Require().Equal(&infer.Location{File: path, Line: 2}, row.First)
+}
+
+func (s *AgyTestSuite) TestADifferentFieldOrEnumGivesItsOwnRow() {
+	payload := marshalStep(&geminicoder.Step{
+		Type: cortexpb.CortexStepType(12345),
+		Metadata: &cortexpb.CortexStepMetadata{
+			SensitivityLevel:         cortexpb.SensitivityLevel(77),
+			NonStandardCreditReasons: []cortexpb.CortexStepCreditReason{5},
+		},
+	})
+	path := s.conversation(conversationID+".db", inSequence(payload)...)
+
+	report := s.inferred(path)
+
+	rows := ofKind(report, infer.KindUnknownEnumValue)
+	s.Require().Len(report.Findings, 3, "findings: %+v", report.Findings)
+	enumsByPath := map[string]string{}
+	for _, row := range rows {
+		enumsByPath[row.KeyPath] = row.Detail
+	}
+	s.Require().Equal(map[string]string{
+		"type":                                   stepTypeEnum,
+		"metadata.sensitivity_level":             sensitivityLevelEnum,
+		"metadata.non_standard_credit_reasons[]": creditReasonEnum,
+	}, enumsByPath)
+}
+
+func (s *AgyTestSuite) TestACleanTrajectoryMetadataIsAnotherRecordWithoutFindings() {
+	path := s.conversationWithMetadata(inSequence(cleanStep(), cleanStep()), metadataRow{id: "main", data: trajectoryMetadata()})
+
+	report := s.inferred(path)
+
+	s.Require().Equal(1, report.Files)
+	s.Require().Equal(3, report.Records)
+	s.Require().Empty(report.Findings)
+	s.Require().False(report.Drift())
+}
+
+func (s *AgyTestSuite) TestADepartureInTheTrajectoryMetadataIsLocatedAtItsMetadataRecord() {
+	cases := []struct {
+		name     string
+		extra    []byte
+		kind     infer.Kind
+		keyPath  string
+		detail   string
+		observed []string
+	}{
+		{
+			name:     "an unknown field",
+			extra:    unknown(unknownNumber, protowire.VarintType),
+			kind:     infer.KindUnknownField,
+			keyPath:  "999",
+			observed: []string{"varint"},
+		},
+		{
+			name:     "a wire type its field does not accept",
+			extra:    unknown(nestingDepthField, protowire.BytesType),
+			kind:     infer.KindTypeMismatch,
+			keyPath:  "nesting_depth",
+			detail:   "int32",
+			observed: []string{"bytes"},
+		},
+		{
+			name:     "an undeclared enum number",
+			extra:    marshalMessage(&cortexpb.CortexTrajectoryMetadata{InteractionMode: cortexpb.InteractionMode(7)}),
+			kind:     infer.KindUnknownEnumValue,
+			keyPath:  "interaction_mode",
+			detail:   interactionModeEnum,
+			observed: []string{"7"},
+		},
+	}
+	for _, tc := range cases {
+		s.Run(tc.name, func() {
+			path := s.conversationWithMetadata(inSequence(cleanStep()), metadataRow{id: "main", data: trajectoryMetadata(tc.extra)})
+
+			report := s.inferred(path)
+
+			s.Require().Len(report.Findings, 1, "findings: %+v", report.Findings)
+			row := s.one(report, tc.kind)
+			s.Require().Equal(trajectoryMetadataMessage, row.Message)
+			s.Require().Equal(tc.keyPath, row.KeyPath)
+			s.Require().Equal(tc.detail, row.Detail)
+			s.Require().Equal(tc.observed, row.Observed)
+			s.Require().Equal(1, row.Count)
+			s.Require().True(row.Drift)
+			s.Require().Equal(assumedVersion, row.AppVersion)
+			s.Require().Equal(revision, row.Revision)
+			s.Require().Equal(&infer.Location{File: path, Line: 1, Metadata: true}, row.First)
+			s.Require().Equal(2, report.Records)
+		})
+	}
+}
+
+func (s *AgyTestSuite) TestMetadataRecordsAreNumberedApartFromTheSteps() {
+	path := s.conversationWithMetadata(inSequence(cleanStep(), cleanStep(), cleanStep()),
+		metadataRow{id: "a", data: trajectoryMetadata()},
+		metadataRow{id: "main", data: trajectoryMetadata(unknown(unknownNumber, protowire.VarintType))},
+	)
+
+	report := s.inferred(path)
+
+	row := s.one(report, infer.KindUnknownField)
+	s.Require().Equal(&infer.Location{File: path, Line: 2, Metadata: true}, row.First)
+	s.Require().Equal(5, report.Records)
+}
+
+func (s *AgyTestSuite) TestAMetadataFindingReadsFileMetadataLineInTextAndIsFlaggedInJSONWhileAStepFindingIsNot() {
+	path := s.conversationWithMetadata(
+		inSequence(withUnknown(cleanStep(), unknown(unknownNumber, protowire.VarintType))),
+		metadataRow{id: "main", data: trajectoryMetadata(unknown(unknownNumber, protowire.VarintType))},
+	)
+	report := s.inferred(path)
+	var text, asJSON bytes.Buffer
+	s.Require().NoError(report.WriteText(&text))
+	s.Require().NoError(report.WriteJSON(&asJSON))
+
+	s.Require().Len(report.Findings, 2, "findings: %+v", report.Findings)
+	locations := map[string]string{}
+	for line := range strings.SplitSeq(text.String(), "\n") {
+		fields := strings.Fields(line)
+		switch {
+		case strings.Contains(line, trajectoryMetadataMessage):
+			locations[trajectoryMetadataMessage] = fields[len(fields)-1]
+		case strings.Contains(line, stepMessage):
+			locations[stepMessage] = fields[len(fields)-1]
+		}
+	}
+	s.Require().Equal(map[string]string{
+		stepMessage:               path + ":1",
+		trajectoryMetadataMessage: path + ":metadata:1",
+	}, locations)
+	var decoded struct {
+		Findings []struct {
+			Message string                     `json:"message"`
+			First   map[string]json.RawMessage `json:"first"`
+		} `json:"findings"`
+	}
+	s.Require().NoError(json.Unmarshal(asJSON.Bytes(), &decoded))
+	s.Require().Len(decoded.Findings, 2)
+	for _, f := range decoded.Findings {
+		s.Require().Contains(f.First, "file")
+		s.Require().Contains(f.First, "line")
+		switch f.Message {
+		case trajectoryMetadataMessage:
+			s.Require().Equal("true", string(f.First["metadata"]))
+		case stepMessage:
+			s.Require().NotContains(f.First, "metadata")
+		default:
+			s.Require().Fail("unexpected finding", f.Message)
+		}
+	}
+}
+
+func (s *AgyTestSuite) TestAMetadataBlobThatDoesNotDecodeIsUndecodableAtItsMetadataRecord() {
+	path := s.conversationWithMetadata(inSequence(cleanStep()),
+		metadataRow{id: "main", data: []byte{0xff, 0xff, 0xff}},
+	)
+
+	report := s.inferred(path)
+
+	s.Require().Len(report.Findings, 1, "findings: %+v", report.Findings)
+	row := s.one(report, infer.KindUndecodable)
+	s.Require().NotEmpty(row.Detail)
+	s.Require().Equal(trajectoryMetadataMessage, row.Message)
+	s.Require().Equal(assumedVersion, row.AppVersion)
+	s.Require().Equal(revision, row.Revision)
+	s.Require().Equal(1, row.Count)
+	s.Require().True(row.Drift)
+	s.Require().Equal(&infer.Location{File: path, Line: 1, Metadata: true}, row.First)
+}
+
+func (s *AgyTestSuite) TestANullMetadataBlobIsAnEmptyRecordWithoutFindings() {
+	path := s.conversationWithMetadata(inSequence(cleanStep()), metadataRow{id: "main", null: true})
+
+	report := s.inferred(path)
+
+	s.Require().Equal(2, report.Records)
+	s.Require().Empty(report.Findings)
+}
+
+func (s *AgyTestSuite) TestReadLogVisitsTheStepsThenTheMetadataRowsInIdOrderAsMetadataRecords() {
+	older, main := trajectoryMetadata(), trajectoryMetadata(unknown(unknownNumber, protowire.VarintType))
+	path := s.conversationWithMetadata(inSequence(cleanStep(), cleanStep()),
+		metadataRow{id: "main", data: main},
+		metadataRow{id: "a", data: older},
+	)
+
+	records := s.steps(path)
+
+	s.Require().Len(records, 4)
+	s.Require().Equal([]int{1, 2, 1, 2}, []int{records[0].Line, records[1].Line, records[2].Line, records[3].Line})
+	s.Require().Equal([]harness.CatalogueMessage{
+		harness.StepMessage, harness.StepMessage, harness.MetadataMessage, harness.MetadataMessage,
+	}, []harness.CatalogueMessage{records[0].Message, records[1].Message, records[2].Message, records[3].Message})
+	s.Require().Equal(older, records[2].Proto)
+	s.Require().Equal(main, records[3].Proto)
+	for _, r := range records {
+		s.Require().Nil(r.JSON)
+		s.Require().NoError(r.Err)
+	}
+}
+
+func (s *AgyTestSuite) TestANullMetadataBlobIsAnEmptyNonNilMetadataRecord() {
+	path := s.conversationWithMetadata(nil, metadataRow{id: "main", null: true})
+
+	records := s.steps(path)
+
+	s.Require().Len(records, 1)
+	s.Require().Equal(harness.MetadataMessage, records[0].Message)
+	s.Require().NotNil(records[0].Proto)
+	s.Require().Empty(records[0].Proto)
+}
+
+func (s *AgyTestSuite) TestAConversationWithoutAMetadataTableHasTheStepsAlone() {
+	path := s.conversation(conversationID+".db", inSequence(cleanStep(), cleanStep())...)
+
+	records := s.steps(path)
+	report := s.inferred(path)
+
+	s.Require().Len(records, 2)
+	for _, r := range records {
+		s.Require().Equal(harness.StepMessage, r.Message)
+	}
+	s.Require().Equal(2, report.Records)
+	s.Require().Empty(report.Findings)
+}
+
+func (s *AgyTestSuite) TestAnEmptyMetadataTableHasNoMetadataRecords() {
+	path := s.conversationWithMetadata(inSequence(cleanStep()))
+
+	records := s.steps(path)
+
+	s.Require().Len(records, 1)
+	s.Require().Equal(harness.StepMessage, records[0].Message)
+}
+
+func (s *AgyTestSuite) TestReadLogStopsWithAWrappedCancellationWhenTheContextIsCancelledDuringTheMetadataRows() {
+	path := s.conversationWithMetadata(inSequence(cleanStep()),
+		metadataRow{id: "a", data: trajectoryMetadata()},
+		metadataRow{id: "b", data: trajectoryMetadata()},
+		metadataRow{id: "c", data: trajectoryMetadata()},
+	)
+	ctx, cancel := context.WithCancel(s.T().Context())
+	steps, metadata := 0, 0
+
+	err := agy.New().ReadLog(ctx, path, func(r harness.Record) error {
+		if r.Message == harness.MetadataMessage {
+			metadata++
+			cancel()
+			return nil
+		}
+		steps++
+		return nil
+	})
+
+	s.Require().ErrorIs(err, context.Canceled)
+	s.Require().ErrorContains(err, path)
+	s.Require().Equal(1, steps)
+	s.Require().Equal(1, metadata)
+}
+
+func (s *AgyTestSuite) TestReadLogStopsAtTheFirstErrorTheVisitReturnsForAMetadataRecord() {
+	path := s.conversationWithMetadata(inSequence(cleanStep()),
+		metadataRow{id: "a", data: trajectoryMetadata()},
+		metadataRow{id: "b", data: trajectoryMetadata()},
+	)
+	metadata := 0
+
+	err := agy.New().ReadLog(s.T().Context(), path, func(r harness.Record) error {
+		if r.Message == harness.MetadataMessage {
+			metadata++
+			return errStop
+		}
+		return nil
+	})
+
+	s.Require().ErrorIs(err, errStop)
+	s.Require().Equal(1, metadata)
+}
+
+func (s *AgyTestSuite) TestAMetadataTableThatCannotBeReadFailsNamingTheConversationAfterTheSteps() {
+	path := s.conversation(conversationID+".db", inSequence(cleanStep(), cleanStep())...)
+	db, err := sql.Open("sqlite", path)
+	s.Require().NoError(err)
+	_, err = db.Exec("CREATE TABLE trajectory_metadata_blob (unrelated INTEGER)")
+	s.Require().NoError(err)
+	s.Require().NoError(db.Close())
+	steps := 0
+
+	err = agy.New().ReadLog(s.T().Context(), path, func(r harness.Record) error {
+		s.Require().Equal(harness.StepMessage, r.Message)
+		steps++
+		return nil
+	})
+
+	s.Require().Error(err)
+	s.Require().ErrorContains(err, path)
+	s.Require().Equal(2, steps)
 }
 
 func (s *AgyTestSuite) fakeAgy(body string) string {
@@ -1293,4 +1850,40 @@ func mismatchedGenerationVersion(wireType protowire.Type) []byte {
 
 func stepWithMetadata(metadata []byte) []byte {
 	return protowire.AppendBytes(protowire.AppendTag(nil, metadataField, protowire.BytesType), metadata)
+}
+
+func marshalMessage(m proto.Message) []byte {
+	payload, err := proto.Marshal(m)
+	if err != nil {
+		panic(err)
+	}
+	return payload
+}
+
+func anyOf(m proto.Message) *anypb.Any {
+	packed, err := anypb.New(m)
+	if err != nil {
+		panic(err)
+	}
+	return packed
+}
+
+func unpackedCreditReasons(numbers ...uint64) []byte {
+	var out []byte
+	for _, number := range numbers {
+		out = protowire.AppendVarint(protowire.AppendTag(out, nonStandardCreditReasonsField, protowire.VarintType), number)
+	}
+	return out
+}
+
+func packedCreditReasons(numbers ...uint64) []byte {
+	var packed []byte
+	for _, number := range numbers {
+		packed = protowire.AppendVarint(packed, number)
+	}
+	return protowire.AppendBytes(protowire.AppendTag(nil, nonStandardCreditReasonsField, protowire.BytesType), packed)
+}
+
+func trajectoryMetadata(extra ...[]byte) []byte {
+	return withUnknown(marshalMessage(&cortexpb.CortexTrajectoryMetadata{ProjectId: "project", Tags: []string{"tag"}}), extra...)
 }

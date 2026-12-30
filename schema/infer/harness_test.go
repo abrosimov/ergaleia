@@ -21,6 +21,7 @@ const (
 	assumedKeyPath         = "the assumed harness version"
 	reasonNotInCatalogue   = "no catalogue entry for the version"
 	reasonNoStepMessage    = "catalogue entry names no step message"
+	reasonNoMetadataMsg    = "catalogue entry names no metadata message"
 	agyVendor              = "antigravity"
 	agyVersion             = "1.6.4"
 	agyRevision            = "v1_6_4"
@@ -378,10 +379,12 @@ func (s *CallerDefinedHarnessTestSuite) TestAHarnessThatIsNotRegisteredAnywhereR
 	s.write("logs/b.jsonl", "ignored")
 	s.write("logs/c.txt", "ignored")
 	dir := filepath.Join(s.dir, "logs")
+	physical, err := filepath.EvalSymlinks(dir)
+	s.Require().NoError(err)
 
 	report := s.runWith(mine, infer.Options{Paths: []string{dir}})
 
-	s.Require().Equal([]string{filepath.Join(dir, "a.mylog"), filepath.Join(dir, "sub", "c.mylog")}, mine.readPaths)
+	s.Require().Equal([]string{filepath.Join(physical, "a.mylog"), filepath.Join(physical, "sub", "c.mylog")}, mine.readPaths)
 	s.Require().Equal(claude, report.Vendor)
 	s.Require().Equal(2, report.Files)
 	s.Require().Equal(2, report.Records)
@@ -465,6 +468,34 @@ func (s *CallerDefinedHarnessTestSuite) TestAProtobufRecordOfAVendorWhoseCatalog
 	s.Require().Equal(reasonNoStepMessage, row.Detail)
 	s.Require().Equal(claudeVersion, row.AppVersion)
 	s.Require().Equal("my.version", row.KeyPath)
+}
+
+func (s *CallerDefinedHarnessTestSuite) TestAMetadataRecordOfAVendorWhoseCatalogueEntryNamesNoMetadataMessageIsUnresolvedApartFromItsSteps() {
+	mine := s.mine()
+	mine.records = []harness.Record{
+		{Line: 1, Proto: []byte{}},
+		{Line: 1, Proto: []byte{}, Message: harness.MetadataMessage},
+		{Line: 2, Proto: []byte{}, Message: harness.MetadataMessage},
+	}
+	path := s.write("a.mylog", "ignored")
+
+	report := s.runWith(mine, infer.Options{Paths: []string{path}})
+
+	rows := ofKind(report, infer.KindUnresolvedVersion)
+	s.Require().Len(rows, 2, "findings: %+v", report.Findings)
+	byDetail := map[string]infer.Finding{rows[0].Detail: rows[0], rows[1].Detail: rows[1]}
+	s.Require().Len(byDetail, 2)
+	step, metadata := byDetail[reasonNoStepMessage], byDetail[reasonNoMetadataMsg]
+	s.Require().Equal(1, step.Count)
+	s.Require().Equal(&infer.Location{File: path, Line: 1}, step.First)
+	s.Require().Equal(2, metadata.Count)
+	s.Require().Equal(&infer.Location{File: path, Line: 1, Metadata: true}, metadata.First)
+	for _, row := range rows {
+		s.Require().Equal("my.version", row.KeyPath)
+		s.Require().Equal(claudeVersion, row.AppVersion)
+		s.Require().True(row.Drift)
+	}
+	s.Require().Equal(3, report.Records)
 }
 
 func (s *CallerDefinedHarnessTestSuite) TestAnEmptyProtobufStepIsAStepWithoutFindings() {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strconv"
 	"strings"
@@ -200,6 +201,48 @@ func (s *ReportTestSuite) TestKindsKnowWhetherTheyAreDrift() {
 	}
 	s.Require().False(infer.KindRecordTypeNeverSeen.Drift())
 	s.Require().False(infer.KindFieldNeverSeen.Drift())
+}
+
+func (s *ReportTestSuite) TestAnUndeclaredEnumNumberIsDrift() {
+	s.Require().Equal(infer.Kind("unknown_enum_value"), infer.KindUnknownEnumValue)
+	s.Require().True(infer.Kind("unknown_enum_value").Drift())
+	report, _ := s.runSteps(swatchStep(varintField(colourField, undeclaredColour)))
+	var out bytes.Buffer
+
+	s.Require().NoError(report.WriteText(&out))
+
+	s.Require().True(s.one(report, infer.KindUnknownEnumValue).Drift)
+	s.Require().True(report.Drift())
+	s.Require().Contains(out.String(), "unknown enum value")
+}
+
+func (s *ReportTestSuite) TestAnUndeclaredEnumNumberSortsAfterAnUnknownFieldAndBeforeATypeMismatchWhateverTheOrderOfTheRecords() {
+	steps := [][]byte{
+		attachmentStep(typeURL(frameMessage), bytesField(1, anyValue(typeURL("no.such.Message"), []byte{1, 2, 3}))),
+		swatchStep(varintField(colourField, undeclaredColour)),
+		swatchStep(bytesField(colourField, []byte("x"))),
+	}
+	want := []infer.Kind{infer.KindUnknownField, infer.KindUnknownEnumValue, infer.KindTypeMismatch}
+	for _, order := range [][]int{{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}} {
+		s.Run(fmt.Sprint(order), func() {
+			ordered := make([][]byte, 0, len(order))
+			for _, i := range order {
+				ordered = append(ordered, steps[i])
+			}
+
+			report, _ := s.runSteps(ordered...)
+
+			kinds := make([]infer.Kind, 0, len(report.Findings))
+			for _, row := range report.Findings {
+				kinds = append(kinds, row.Kind)
+				s.Require().Equal("attachments[].colour", row.KeyPath, "row: %+v", row)
+				s.Require().Equal(agyVersion, row.AppVersion)
+				s.Require().Equal(agyRevision, row.Revision)
+				s.Require().Empty(row.RecordType)
+			}
+			s.Require().Equal(want, kinds)
+		})
+	}
 }
 
 func (s *ReportTestSuite) TestAReportHasDriftOnlyWhenARowIsDrift() {

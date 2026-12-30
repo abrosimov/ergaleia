@@ -157,6 +157,35 @@ func (s *RunTestSuite) TestASymlinkedRootNamesItsLogsUnderTheLinkNotTheTarget() 
 	}
 }
 
+func (s *RunTestSuite) TestADotDotAfterALinkReadsTheLogsOfThePhysicalDirectoryAndNamesThemLexically() {
+	cases := []struct {
+		name        string
+		lexicalLogs bool
+	}{
+		{name: "another directory of that name next to the link", lexicalLogs: true},
+		{name: "no directory of that name next to the link"},
+	}
+	for _, tc := range cases {
+		s.Run(tc.name, func() {
+			physical := s.write("a/real/"+sessionFile, s.marked("physical"))
+			s.Require().NoError(os.MkdirAll(filepath.Join(s.dir, "a", "b"), 0o755))
+			s.Require().NoError(os.Symlink(filepath.Join("a", "b"), filepath.Join(s.dir, "link")))
+			if tc.lexicalLogs {
+				s.write("real/"+sessionFile, s.marked("lexical"))
+			}
+			root := s.dir + string(filepath.Separator) + filepath.FromSlash("link/../real")
+
+			report := s.run(claude, root)
+
+			s.Require().Equal(1, report.Files)
+			s.Require().Equal([]string{"physical"}, s.markersOf(report))
+			read := s.newKey(report, "physical").First
+			s.Require().Equal(&infer.Location{File: filepath.Join(root, sessionFile), Line: 1}, read)
+			s.Require().NotEqual(physical, read.File)
+		})
+	}
+}
+
 func (s *RunTestSuite) TestARootGivenByLinkAndByTargetIsReadOnceUnderTheFirstNameGiven() {
 	real := filepath.Join(s.dir, "real")
 	s.write("real/"+sessionFile, s.marked("m"))

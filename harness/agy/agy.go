@@ -4,9 +4,7 @@ package agy
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -16,14 +14,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"sync"
+	"time"
 
 	// Registers the step messages of the Antigravity revisions in the schema catalogue.
 	_ "github.com/abrosimov/ergaleia-proto/ergaleia/third_party/antigravity/v1_6_4/third_party/gemini_coder/proto"
 	// Registers the pure-Go SQLite driver as "sqlite".
 	_ "modernc.org/sqlite"
-
-	schemacataloguev1 "github.com/abrosimov/ergaleia-proto/ergaleia/schemacatalogue/v1"
 
 	"github.com/abrosimov/ergaleia/harness"
 )
@@ -35,12 +33,18 @@ const (
 	// The step_format of a step_payload that is a whole step message.
 	stepMessageFormat = 0
 	walSuffix         = "-wal"
+	versionTimeout    = 5 * time.Second
+	versionWaitDelay  = time.Second
 )
 
-var conversationFile *regexp.Regexp
+var (
+	conversationFile *regexp.Regexp
+	dottedVersion    *regexp.Regexp
+)
 
 func init() {
 	conversationFile = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.db$`)
+	dottedVersion = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+$`)
 }
 
 type conversations struct {
@@ -50,9 +54,10 @@ type conversations struct {
 }
 
 // New returns the harness for Antigravity conversations, which record no version: every record takes the version
-// of the catalogue entry that carries the SHA-256 of the agy executable found on PATH, if any. It opens them
-// read-only; a conversation with a write-ahead log is read from a copy in a temporary directory, which is removed
-// afterwards.
+// that agy --version prints, run once with the agy found on PATH. That is the installed agy's version, not
+// necessarily that of the agy that wrote an older conversation; with infer.Options.AssumeHarnessVersion set, agy
+// is not run. It opens the conversations read-only; a conversation with a write-ahead log is read from a copy in a
+// temporary directory, which is removed afterwards.
 //
 // A conversation that agy writes while it is read may read inconsistently or fail: a database without a
 // write-ahead log is opened as immutable, without locks, and a database with one is copied with its log, not
@@ -66,8 +71,7 @@ func (c *conversations) Name() string {
 }
 
 func (c *conversations) Describe() string {
-	return "<cascade_id>.db conversations of Antigravity (agy); version from the catalogue entry carrying the " +
-		"SHA-256 of the agy executable on PATH"
+	return "<cascade_id>.db conversations of Antigravity (agy); version from agy --version"
 }
 
 func (c *conversations) IsLog(fileName string) bool {
@@ -92,43 +96,30 @@ func (c *conversations) resolve() {
 	})
 }
 
+// The Harness interface gives Versions and VersionKey no context, so the run is bounded by its own timeout.
 func installedVersion() (version, source string) {
 	path, err := exec.LookPath(executable)
 	if err != nil {
 		return "", "agy executable (not found on PATH)"
 	}
-	source = "sha256 of " + path
-	sum, err := fileSHA256(path)
-	if err != nil {
-		return "", fmt.Sprintf("%s (%v)", source, err)
+	source = "agy --version (" + path + ")"
+	ctx, cancel := context.WithTimeout(context.Background(), versionTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, path, "--version")
+	// A child the killed agy leaves behind would otherwise hold its output open past the timeout.
+	cmd.WaitDelay = versionWaitDelay
+	out, err := cmd.Output()
+	switch {
+	case err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded):
+		return "", fmt.Sprintf("%s failed: no answer within %s", source, versionTimeout)
+	case err != nil:
+		return "", fmt.Sprintf("%s failed: %v", source, err)
 	}
-	catalogue, err := schemacataloguev1.Load()
-	if err != nil {
-		return "", fmt.Sprintf("%s (%v)", source, err)
+	printed := strings.TrimSpace(string(out))
+	if !dottedVersion.MatchString(printed) {
+		return "", source + " printed no version"
 	}
-	for _, entry := range catalogue.GetEntries() {
-		if entry.GetVendor() == vendor && entry.GetSourceSha256() == sum {
-			return entry.GetAppVersion(), source
-		}
-	}
-	return "", source + " (in no catalogue entry)"
-}
-
-func fileSHA256(path string) (sum string, err error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", fmt.Errorf("hashing the agy executable: %w", err)
-	}
-	defer func() {
-		if closeErr := f.Close(); closeErr != nil {
-			err = errors.Join(err, fmt.Errorf("closing the agy executable: %w", closeErr))
-		}
-	}()
-	hash := sha256.New()
-	if _, err := io.Copy(hash, f); err != nil {
-		return "", fmt.Errorf("hashing %s: %w", path, err)
-	}
-	return hex.EncodeToString(hash.Sum(nil)), nil
+	return printed, source
 }
 
 func (c *conversations) ReadLog(ctx context.Context, path string, visit func(harness.Record) error) (err error) {

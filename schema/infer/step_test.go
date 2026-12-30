@@ -29,6 +29,8 @@ const (
 	notesField       = protowire.Number(5)
 	nestedField      = protowire.Number(6)
 	innerField       = protowire.Number(7)
+	choiceMessage    = protowire.Number(8)
+	choiceScalar     = protowire.Number(9)
 	declaredColour   = 1
 	undeclaredColour = 9
 )
@@ -82,9 +84,17 @@ func registerFixtureTypes() {
 			fixtureField("value", 2, optional, messageKind, ".google.protobuf.Any"),
 		},
 	}
+	int32Kind := descriptorpb.FieldDescriptorProto_TYPE_INT32
+	choiceMessageField := fixtureField("a", int32(choiceMessage), optional, messageKind, "."+swatchMessage)
+	choiceMessageField.OneofIndex = proto.Int32(0)
+	choiceScalarField := fixtureField("b", int32(choiceScalar), optional, int32Kind, "")
+	choiceScalarField.OneofIndex = proto.Int32(0)
 	swatch := &descriptorpb.DescriptorProto{
-		Name: proto.String("Swatch"),
+		Name:      proto.String("Swatch"),
+		OneofDecl: []*descriptorpb.OneofDescriptorProto{{Name: proto.String("choice")}},
 		Field: []*descriptorpb.FieldDescriptorProto{
+			choiceMessageField,
+			choiceScalarField,
 			fixtureField("colour", int32(colourField), optional, enumKind, colour),
 			fixtureField("shades", int32(shadesField), repeated, enumKind, colour),
 			fixtureField("by_name", int32(byNameField), repeated, messageKind, "."+swatchMessage+".ByNameEntry"),
@@ -449,6 +459,59 @@ func (s *StepTestSuite) TestCleanMessageValuedMapEntriesAreNotDrift() {
 
 	s.Require().Equal(1, report.Records)
 	s.Require().Empty(report.Findings)
+}
+
+func (s *StepTestSuite) TestAOneofMemberReplacedByAnotherMemberIsNotCheckedInItsDiscardedOccurrence() {
+	swatch := joined(
+		bytesField(choiceMessage, byNameEntry("x", undeclaredColour)),
+		varintField(choiceScalar, 1),
+		bytesField(choiceMessage, byNameEntry("y", declaredColour)),
+	)
+
+	report, _ := s.runSteps(swatchStep(swatch))
+
+	s.Require().Equal(1, report.Records)
+	s.Require().Empty(report.Findings)
+}
+
+func (s *StepTestSuite) TestARepeatedElementBelowAReplacedOneofMemberIsCheckedInTheOccurrenceThatDecodingKept() {
+	swatch := joined(
+		bytesField(choiceMessage, bytesField(nestedField, byNameEntry("x", declaredColour))),
+		varintField(choiceScalar, 1),
+		bytesField(choiceMessage, bytesField(nestedField, byNameEntry("y", undeclaredColour))),
+	)
+
+	report, _ := s.runSteps(swatchStep(swatch))
+
+	s.requireOnlyFinding(report, infer.KindUnknownEnumValue, swatchMessage, "attachments[].a.nested[].by_name{}", colourEnum, []string{"9"})
+}
+
+func (s *StepTestSuite) TestARepeatedElementOfTheWrongWireTypeBetweenTwoElementsKeepsTheElementsChecked() {
+	swatch := joined(
+		bytesField(nestedField, byNameEntry("a", declaredColour)),
+		varintField(nestedField, 5),
+		bytesField(nestedField, byNameEntry("b", undeclaredColour)),
+	)
+
+	report, _ := s.runSteps(swatchStep(swatch))
+
+	s.Require().Len(report.Findings, 2, "findings: %+v", report.Findings)
+	mismatch := s.one(report, infer.KindTypeMismatch)
+	s.Require().Equal(swatchMessage, mismatch.Message)
+	s.Require().Equal("attachments[].nested", mismatch.KeyPath)
+	s.Require().Equal("repeated Swatch", mismatch.Detail)
+	s.Require().Equal([]string{"varint"}, mismatch.Observed)
+	enum := s.one(report, infer.KindUnknownEnumValue)
+	s.Require().Equal(swatchMessage, enum.Message)
+	s.Require().Equal("attachments[].nested[].by_name{}", enum.KeyPath)
+	s.Require().Equal(colourEnum, enum.Detail)
+	s.Require().Equal([]string{"9"}, enum.Observed)
+}
+
+func (s *StepTestSuite) TestAMapFieldWrittenAsAVarintIsATypeMismatchAtTheFieldAndNotWalkedAsAnEntry() {
+	report, _ := s.runSteps(swatchStep(varintField(byNameField, undeclaredColour)))
+
+	s.requireOnlyFinding(report, infer.KindTypeMismatch, swatchMessage, "attachments[].by_name", "map<string, Colour>", []string{"varint"})
 }
 
 func (s *StepTestSuite) TestAMessageValuedMapValueThatDoesNotDecodeMakesTheEnclosingPayloadUndecodable() {

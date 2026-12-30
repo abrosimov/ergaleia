@@ -122,7 +122,7 @@ func (s *ClaudeTestSuite) TestTheHarnessIsClaude() {
 	h := claude.New()
 
 	s.Require().Equal("claude", h.Name())
-	s.Require().Equal("<session>.jsonl and agent-*.jsonl of Claude Code", h.Describe())
+	s.Require().Equal("<session>.jsonl and agent-*.jsonl of Claude Code; version from the version key", h.Describe())
 	s.Require().Equal("version", h.VersionKey())
 }
 

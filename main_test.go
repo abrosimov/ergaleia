@@ -511,9 +511,9 @@ func (s *MainTestSuite) TestSchemaInferHelpListsEveryVendorAndTheAssumedVersionF
 	s.Require().Empty(got.stdout)
 	for _, want := range []string{
 		"antigravity|claude|codex",
-		"<cascade_id>.db conversations of Antigravity (agy)",
-		"<session>.jsonl and agent-*.jsonl of Claude Code",
-		"rollout-*.jsonl of Codex",
+		"<cascade_id>.db conversations of Antigravity (agy); version from agy --version",
+		"<session>.jsonl and agent-*.jsonl of Claude Code; version from the version key",
+		"rollout-*.jsonl of Codex; version from payload.cli_version",
 		"-assume-harness-version",
 	} {
 		s.Require().Contains(got.stderr, want)

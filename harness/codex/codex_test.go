@@ -108,7 +108,7 @@ func (s *CodexTestSuite) TestTheHarnessIsCodex() {
 	h := codex.New()
 
 	s.Require().Equal("codex", h.Name())
-	s.Require().Equal("rollout-*.jsonl of Codex", h.Describe())
+	s.Require().Equal("rollout-*.jsonl of Codex; version from payload.cli_version", h.Describe())
 	s.Require().Equal("payload.cli_version", h.VersionKey())
 }
 

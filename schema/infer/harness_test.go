@@ -422,7 +422,8 @@ func (s *CallerDefinedHarnessTestSuite) TestAHarnessWhoseVendorIsNotInTheCatalog
 
 	report, err := infer.Run(s.T().Context(), mine, infer.Options{Paths: []string{path}})
 
-	s.Require().ErrorContains(err, "no entry for vendor nosuchvendor")
+	s.Require().ErrorIs(err, infer.ErrVendorNotInCatalogue)
+	s.Require().ErrorContains(err, "nosuchvendor")
 	s.Require().Nil(report)
 	s.Require().Empty(mine.readPaths)
 }

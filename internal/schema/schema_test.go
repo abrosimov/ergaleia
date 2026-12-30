@@ -18,6 +18,10 @@ import (
 	// Registers the pure-Go SQLite driver as "sqlite".
 	_ "modernc.org/sqlite"
 
+	"github.com/abrosimov/ergaleia/harness"
+	"github.com/abrosimov/ergaleia/harness/agy"
+	"github.com/abrosimov/ergaleia/harness/claude"
+	"github.com/abrosimov/ergaleia/harness/codex"
 	"github.com/abrosimov/ergaleia/internal/schema"
 	"github.com/abrosimov/ergaleia/schema/infer"
 )
@@ -40,9 +44,15 @@ const (
 )
 
 var vendorLine = map[string]string{
-	"antigravity": "<cascade_id>.db conversations of Antigravity (agy)",
-	"claude":      "<session>.jsonl and agent-*.jsonl of Claude Code",
-	"codex":       "rollout-*.jsonl of Codex",
+	"antigravity": "<cascade_id>.db conversations of Antigravity (agy); version from agy --version",
+	"claude":      "<session>.jsonl and agent-*.jsonl of Claude Code; version from the version key",
+	"codex":       "rollout-*.jsonl of Codex; version from payload.cli_version",
+}
+
+var versionSource = map[string]string{
+	"antigravity": "agy --version",
+	"claude":      "the version key",
+	"codex":       "payload.cli_version",
 }
 
 var errSink = errors.New("sink failed")
@@ -216,8 +226,23 @@ func (s *SchemaTestSuite) TestInferUsageListsEveryVendorWithItsDescriptionInName
 func (s *SchemaTestSuite) TestInferUsageDescribesWhereEachVendorsVersionComesFrom() {
 	got := s.run("infer", "-h")
 
-	for _, want := range []string{"version in claude", "payload.cli_version in codex", "SHA-256 of the", "agy executable on PATH in antigravity"} {
-		s.Require().Contains(strings.Join(strings.Fields(got.stderr), " "), want)
+	for _, h := range []harness.Harness{agy.New(), claude.New(), codex.New()} {
+		s.Run(h.Name(), func() {
+			s.Require().Contains(h.Describe(), versionSource[h.Name()], "the vendor's own description does not name its version source")
+			line := regexp.MustCompile(`(?m)^  ` + regexp.QuoteMeta(h.Name()) + ` +` + regexp.QuoteMeta(h.Describe()) + `$`)
+			s.Require().Regexp(line, got.stderr)
+		})
+	}
+}
+
+func (s *SchemaTestSuite) TestTheAssumedVersionFlagHelpNamesNoVendor() {
+	got := s.run("infer", "-h")
+
+	help := regexp.MustCompile(`(?s)-assume-harness-version version\n(.*?)\n  -draft`).FindStringSubmatch(got.stderr)
+	s.Require().Len(help, 2, "no help text for the flag in %q", got.stderr)
+	s.Require().Contains(help[1], "harness version")
+	for _, vendor := range []string{"antigravity", "agy", "claude", "codex", "payload", "SHA-256"} {
+		s.Require().NotContains(strings.ToLower(help[1]), strings.ToLower(vendor))
 	}
 }
 

@@ -12,7 +12,9 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/suite"
 	"google.golang.org/protobuf/encoding/protowire"
@@ -38,8 +40,10 @@ const (
 	conversationID = "0a1b2c3d-4e5f-6789-abcd-ef0123456789"
 	unknownNumber  = protowire.Number(999)
 
-	metadataField             = protowire.Number(5)
-	completedInteractionField = protowire.Number(147)
+	metadataField                 = protowire.Number(5)
+	completedInteractionField     = protowire.Number(147)
+	stepGenerationVersionField    = protowire.Number(21)
+	nonStandardCreditReasonsField = protowire.Number(18)
 
 	createSteps = `CREATE TABLE steps (
 		idx INTEGER PRIMARY KEY,
@@ -297,7 +301,7 @@ func (s *AgyTestSuite) TestTheHarnessIsAntigravity() {
 	h := agy.New()
 
 	s.Require().Equal("antigravity", h.Name())
-	s.Require().Equal("<cascade_id>.db conversations of Antigravity (agy)", h.Describe())
+	s.Require().Equal("<cascade_id>.db conversations of Antigravity (agy); version from agy --version", h.Describe())
 }
 
 func (s *AgyTestSuite) TestIsLogAcceptsConversationDatabasesOnly() {
@@ -818,29 +822,399 @@ func (s *AgyTestSuite) TestWithoutAgyOnThePathEveryStepIsUnresolvedAtTheNotFound
 	}
 }
 
-func (s *AgyTestSuite) TestAnAgyExecutableNoCatalogueEntryCarriesIsNamedWithItsPath() {
-	binDir := s.T().TempDir()
-	executable := filepath.Join(binDir, "agy")
-	s.Require().NoError(os.WriteFile(executable, []byte("not the agy the catalogue knows"), 0o755))
-	s.T().Setenv("PATH", binDir)
+func (s *AgyTestSuite) TestAnAssumedVersionNeedsNeitherAgyNorItsHash() {
+	marker := filepath.Join(s.T().TempDir(), "agy-ran")
+	s.fakeAgy("echo ran > " + shellQuote(marker) + "\necho " + assumedVersion)
+	path := s.conversation(conversationID+".db", inSequence(cleanStep(), withNestedUnknown())...)
+
+	s.Run("a version in the catalogue", func() {
+		report := s.inferred(path)
+
+		s.Require().Equal(2, report.Records)
+		s.Require().Equal("metadata.999", s.one(report, infer.KindUnknownField).KeyPath)
+		s.Require().NoFileExists(marker)
+	})
+	s.Run("a version the catalogue lacks, reported at the assumption", func() {
+		report, err := infer.Run(s.T().Context(), agy.New(), infer.Options{Paths: []string{path}, AssumeHarnessVersion: "0.0.1"})
+
+		s.Require().NoError(err)
+		row := s.one(report, infer.KindUnresolvedVersion)
+		s.Require().Equal("the assumed harness version", row.KeyPath)
+		s.Require().Equal(2, row.Count)
+		s.Require().NoFileExists(marker)
+	})
+	s.Run("no agy on the path", func() {
+		s.T().Setenv("PATH", s.T().TempDir())
+
+		report := s.inferred(path)
+
+		s.Require().Equal("metadata.999", s.one(report, infer.KindUnknownField).KeyPath)
+		s.Require().Empty(ofKind(report, infer.KindUnresolvedVersion))
+	})
+}
+
+func (s *AgyTestSuite) TestTheVersionAgyPrintsIsTheVersionOfEveryRecordAndNamesItsPath() {
+	cases := map[string]string{
+		"a bare version":                 "echo 1.6.4",
+		"a version with spaces and tabs": `printf '  \t1.6.4 \t\n'`,
+		"a version among blank lines":    `printf '\n\n1.6.4\n\n'`,
+	}
+	for name, body := range cases {
+		s.Run(name, func() {
+			executable := s.fakeAgy(body)
+			path := s.conversation(conversationID+".db", inSequence(cleanStep(), cleanStep(), withNestedUnknown())...)
+			h := agy.New()
+
+			report, err := infer.Run(s.T().Context(), h, infer.Options{Paths: []string{path}})
+
+			s.Require().NoError(err)
+			s.Require().Equal("agy --version ("+executable+")", h.VersionKey())
+			s.Require().Equal(assumedVersion, h.Versions(path)(harness.Record{Line: 1, Proto: cleanStep()}))
+			s.Require().Empty(ofKind(report, infer.KindUnresolvedVersion))
+			row := s.one(report, infer.KindUnknownField)
+			s.Require().Equal(assumedVersion, row.AppVersion)
+			s.Require().Equal(revision, row.Revision)
+			s.Require().Equal("metadata.999", row.KeyPath)
+		})
+	}
+}
+
+func (s *AgyTestSuite) TestAVersionAgyDoesNotPrintAsADottedTripleLeavesEveryRecordUnresolved() {
+	cases := map[string]string{
+		"a name before the version":    "echo agy 1.6.4",
+		"two numbers":                  "echo 1.6",
+		"a v prefix":                   "echo v1.6.4",
+		"four numbers":                 "echo 1.6.4.1",
+		"nothing":                      "exit 0",
+		"blank lines":                  `printf '\n \n'`,
+		"two versions":                 "echo 1.6.4\necho 1.6.5",
+		"the version on stderr only":   "echo 1.6.4 >&2",
+		"text after the version":       "echo 1.6.4 extra",
+		"a version in the second line": "echo banner\necho 1.6.4",
+	}
+	for name, body := range cases {
+		s.Run(name, func() {
+			executable := s.fakeAgy(body)
+			path := s.conversation(conversationID+".db", inSequence(cleanStep(), cleanStep(), withNestedUnknown())...)
+			h := agy.New()
+			want := "agy --version (" + executable + ") printed no version"
+
+			report, err := infer.Run(s.T().Context(), h, infer.Options{Paths: []string{path}})
+
+			s.Require().NoError(err)
+			s.Require().Equal(want, h.VersionKey())
+			s.Require().Empty(h.Versions(path)(harness.Record{Line: 1, Proto: cleanStep()}))
+			row := s.one(report, infer.KindUnresolvedVersion)
+			s.Require().Equal(want, row.KeyPath)
+			s.Require().Equal("no version in the record or its file", row.Detail)
+			s.Require().Equal(3, row.Count)
+			s.Require().True(row.Drift)
+			s.Require().Empty(ofKind(report, infer.KindUnknownField))
+		})
+	}
+}
+
+func (s *AgyTestSuite) TestAnAgyThatExitsNonZeroLeavesEveryRecordUnresolvedAtTheExitStatus() {
+	cases := map[string]string{
+		"without output":                   "exit 3",
+		"with a version printed before it": "echo 1.6.4\nexit 3",
+	}
+	for name, body := range cases {
+		s.Run(name, func() {
+			executable := s.fakeAgy(body)
+			path := s.conversation(conversationID+".db", inSequence(cleanStep(), cleanStep())...)
+			h := agy.New()
+			want := "agy --version (" + executable + ") failed: exit status 3"
+
+			report, err := infer.Run(s.T().Context(), h, infer.Options{Paths: []string{path}})
+
+			s.Require().NoError(err)
+			s.Require().Equal(want, h.VersionKey())
+			s.Require().Empty(h.Versions(path)(harness.Record{Line: 1, Proto: cleanStep()}))
+			row := s.one(report, infer.KindUnresolvedVersion)
+			s.Require().Equal(want, row.KeyPath)
+			s.Require().Equal(2, row.Count)
+		})
+	}
+}
+
+func (s *AgyTestSuite) TestAnAgyThatIsNotRunnableLeavesEveryRecordUnresolvedAtTheStartFailure() {
+	dir := s.T().TempDir()
+	executable := filepath.Join(dir, "agy")
+	s.Require().NoError(os.WriteFile(executable, []byte("#!/no/such/interpreter\n"), 0o755))
+	s.T().Setenv("PATH", dir)
+	h := agy.New()
+
+	key := h.VersionKey()
+
+	s.Require().True(strings.HasPrefix(key, "agy --version ("+executable+") failed: "), "key %q", key)
+	s.Require().Empty(h.Versions("x")(harness.Record{Line: 1, Proto: cleanStep()}))
+}
+
+func (s *AgyTestSuite) TestAnAgyThatDoesNotAnswerIsGivenUpOnWithinTheTimeout() {
+	pidFile := filepath.Join(s.T().TempDir(), "sleeper.pid")
+	executable := s.fakeAgy("/bin/sleep 30 &\necho $! > " + shellQuote(pidFile) + "\nwait")
+	s.T().Cleanup(func() { s.stopProcessIn(pidFile) })
 	path := s.conversation(conversationID+".db", inSequence(cleanStep(), cleanStep())...)
 	h := agy.New()
+	started := time.Now()
 
 	report, err := infer.Run(s.T().Context(), h, infer.Options{Paths: []string{path}})
 
+	elapsed := time.Since(started)
 	s.Require().NoError(err)
-	want := "sha256 of " + executable + " (in no catalogue entry)"
+	want := "agy --version (" + executable + ") failed: no answer within 5s"
 	s.Require().Equal(want, h.VersionKey())
+	s.Require().GreaterOrEqual(elapsed, 5*time.Second)
+	s.Require().Less(elapsed, 7*time.Second)
 	row := s.one(report, infer.KindUnresolvedVersion)
 	s.Require().Equal(want, row.KeyPath)
 	s.Require().Equal(2, row.Count)
 }
 
-func (s *AgyTestSuite) TestAnAssumedVersionNeedsNeitherAgyNorItsHash() {
-	s.T().Setenv("PATH", s.T().TempDir())
-	path := s.conversation(conversationID+".db", inSequence(cleanStep())...)
+func (s *AgyTestSuite) TestAgyIsRunOnceForEveryRecordFileAndVersionKeyOfAHarness() {
+	cases := map[string]string{
+		"an agy that prints its version": "echo 1.6.4",
+		"an agy that fails":              "exit 3",
+		"an agy that prints no version":  "echo none",
+	}
+	for name, body := range cases {
+		s.Run(name, func() {
+			counter := filepath.Join(s.T().TempDir(), "runs")
+			s.fakeAgy("echo run >> " + shellQuote(counter) + "\n" + body)
+			s.conversation("0a1b2c3d-4e5f-6789-abcd-ef0123456781.db", inSequence(cleanStep(), cleanStep(), cleanStep())...)
+			s.conversation("0a1b2c3d-4e5f-6789-abcd-ef0123456782.db", inSequence(cleanStep(), withNestedUnknown())...)
+			s.conversation("0a1b2c3d-4e5f-6789-abcd-ef0123456783.db", inSequence(cleanStep())...)
+			h := agy.New()
+
+			_, err := infer.Run(s.T().Context(), h, infer.Options{Paths: []string{s.dir}})
+			first := h.VersionKey()
+			versions := h.Versions(s.dir)
+			for range 3 {
+				versions(harness.Record{Line: 1, Proto: cleanStep()})
+			}
+			var wg sync.WaitGroup
+			for range 8 {
+				wg.Go(func() {
+					h.VersionKey()
+					h.Versions(s.dir)(harness.Record{Line: 1, Proto: cleanStep()})
+				})
+			}
+			wg.Wait()
+
+			s.Require().NoError(err)
+			s.Require().Equal(first, h.VersionKey())
+			s.Require().Equal(1, s.linesIn(counter), "runs of agy by one harness")
+			agy.New().VersionKey()
+			s.Require().Equal(2, s.linesIn(counter), "a new harness runs agy again")
+		})
+	}
+}
+
+func (s *AgyTestSuite) TestAgyIsNotRunBeforeAVersionIsAskedFor() {
+	marker := filepath.Join(s.T().TempDir(), "agy-ran")
+	s.fakeAgy("echo ran > " + shellQuote(marker) + "\necho " + assumedVersion)
+
+	h := agy.New()
+	_ = h.Name()
+	_ = h.Describe()
+	_ = h.IsLog(conversationID + ".db")
+	_ = h.Versions(s.dir)
+
+	s.Require().NoFileExists(marker)
+}
+
+func (s *AgyTestSuite) TestAgyIsRunWithNoStandardInput() {
+	reader, writer, err := os.Pipe()
+	s.Require().NoError(err)
+	original := os.Stdin
+	os.Stdin = reader
+	s.T().Cleanup(func() {
+		os.Stdin = original
+		s.Require().NoError(reader.Close())
+		s.Require().NoError(writer.Close())
+	})
+	executable := s.fakeAgy("while read line; do :; done\necho " + assumedVersion)
+	h := agy.New()
+	started := time.Now()
+
+	key := h.VersionKey()
+
+	s.Require().Equal("agy --version ("+executable+")", key)
+	s.Require().Equal(assumedVersion, h.Versions(s.dir)(harness.Record{Line: 1, Proto: cleanStep()}))
+	s.Require().Less(time.Since(started), 3*time.Second)
+}
+
+func (s *AgyTestSuite) TestAnUnregisteredAnyTypeIsAnUnknownFieldAtItsHolderNamingTheTypeURL() {
+	const typeURL = "type.googleapis.com/no.such.Message"
+	for _, holder := range anyHolders() {
+		s.Run(holder.name, func() {
+			path := s.conversation(conversationID+".db", inSequence(marshalStep(holder.holding(&anypb.Any{TypeUrl: typeURL, Value: []byte{1, 2, 3}})))...)
+
+			report := s.inferred(path)
+
+			s.Require().Len(report.Findings, 1, "findings: %+v", report.Findings)
+			row := s.one(report, infer.KindUnknownField)
+			s.Require().Equal(holder.prefix, row.KeyPath)
+			s.Require().Equal("google.protobuf.Any", row.Message)
+			s.Require().Equal(`type_url "`+typeURL+`" is not registered`, row.Detail)
+			s.Require().True(row.Drift)
+			s.Require().Equal(1, row.Count)
+			s.Require().Equal(assumedVersion, row.AppVersion)
+			s.Require().Equal(&infer.Location{File: path, Line: 1}, row.First)
+		})
+	}
+}
+
+func (s *AgyTestSuite) TestAnAnyWhoseRegisteredTypeCannotDecodeItsValueIsUndecodableAtItsHolderNamingThePayloadType() {
+	metadata := (&cortexpb.CortexStepMetadata{}).ProtoReflect().Descriptor().FullName()
+	for _, holder := range anyHolders() {
+		s.Run(holder.name, func() {
+			garbage := &anypb.Any{TypeUrl: metadataURL(), Value: []byte{0xff, 0xff, 0xff}}
+			path := s.conversation(conversationID+".db", inSequence(marshalStep(holder.holding(garbage)), marshalStep(holder.holding(garbage)))...)
+
+			report := s.inferred(path)
+
+			s.Require().Len(report.Findings, 1, "findings: %+v", report.Findings)
+			row := s.one(report, infer.KindUndecodable)
+			s.Require().Equal(holder.prefix, row.KeyPath)
+			s.Require().Equal(string(metadata), row.Message)
+			s.Require().NotEmpty(row.Detail)
+			s.Require().Equal(2, row.Count)
+			s.Require().True(row.Drift)
+			s.Require().Equal(&infer.Location{File: path, Line: 1}, row.First)
+		})
+	}
+}
+
+func (s *AgyTestSuite) TestAnEmptyAnyHasNoFindings() {
+	for _, holder := range anyHolders() {
+		s.Run(holder.name, func() {
+			path := s.conversation(conversationID+".db", inSequence(marshalStep(holder.holding(&anypb.Any{})))...)
+
+			report := s.inferred(path)
+
+			s.Require().Equal(1, report.Records)
+			s.Require().Empty(report.Findings)
+		})
+	}
+}
+
+func (s *AgyTestSuite) TestAWireTypeMismatchInsideAnAnyContinuesTheKeyPathThroughTheAny() {
+	metadata := (&cortexpb.CortexStepMetadata{}).ProtoReflect().Descriptor().FullName()
+	for _, holder := range anyHolders() {
+		s.Run(holder.name, func() {
+			mismatched := &anypb.Any{TypeUrl: metadataURL(), Value: mismatchedGenerationVersion(protowire.BytesType)}
+			path := s.conversation(conversationID+".db", inSequence(marshalStep(holder.holding(mismatched)))...)
+
+			report := s.inferred(path)
+
+			s.Require().Len(report.Findings, 1, "findings: %+v", report.Findings)
+			row := s.one(report, infer.KindTypeMismatch)
+			s.Require().Equal(holder.prefix+".step_generation_version", row.KeyPath)
+			s.Require().Equal(string(metadata), row.Message)
+			s.Require().Equal("uint32", row.Detail)
+			s.Require().Equal([]string{"bytes"}, row.Observed)
+			s.Require().True(row.Drift)
+		})
+	}
+}
+
+func (s *AgyTestSuite) TestANestedScalarEncodedWithAnotherWireTypeIsATypeMismatchNamedByItsFieldNotItsNumber() {
+	metadata := (&cortexpb.CortexStepMetadata{}).ProtoReflect().Descriptor().FullName()
+	path := s.conversation(conversationID+".db", inSequence(stepWithMetadata(mismatchedGenerationVersion(protowire.BytesType)))...)
 
 	report := s.inferred(path)
 
+	s.Require().Len(report.Findings, 1, "findings: %+v", report.Findings)
+	row := s.one(report, infer.KindTypeMismatch)
+	s.Require().Equal("metadata.step_generation_version", row.KeyPath)
+	s.Require().Equal(string(metadata), row.Message)
+	s.Require().Equal("uint32", row.Detail)
+	s.Require().Equal([]string{"bytes"}, row.Observed)
+	s.Require().Equal(1, row.Count)
+	s.Require().True(row.Drift)
+	s.Require().Equal(assumedVersion, row.AppVersion)
+	s.Require().Equal(revision, row.Revision)
+	s.Require().Equal(&infer.Location{File: path, Line: 1}, row.First)
+	s.Require().Empty(ofKind(report, infer.KindUnknownField))
+}
+
+func (s *AgyTestSuite) TestAPackedRepeatedScalarSentAsBytesIsNotAMismatch() {
+	reasons := protowire.AppendVarint(protowire.AppendVarint(nil, 1), 2)
+	packed := protowire.AppendBytes(protowire.AppendTag(nil, nonStandardCreditReasonsField, protowire.BytesType), reasons)
+	path := s.conversation(conversationID+".db", inSequence(stepWithMetadata(packed))...)
+
+	report := s.inferred(path)
+
+	s.Require().Equal(1, report.Records)
 	s.Require().Empty(report.Findings)
+}
+
+func (s *AgyTestSuite) TestTheSameMismatchTwiceInOneStepCountsOnceAndEveryWireTypeSeenIsObserved() {
+	twice := withUnknown(mismatchedGenerationVersion(protowire.BytesType), mismatchedGenerationVersion(protowire.BytesType))
+	path := s.conversation(conversationID+".db",
+		step{idx: 0, payload: stepWithMetadata(twice)},
+		step{idx: 1, payload: stepWithMetadata(mismatchedGenerationVersion(protowire.Fixed32Type))},
+		step{idx: 2, payload: cleanStep()},
+	)
+
+	report := s.inferred(path)
+
+	s.Require().Len(report.Findings, 1, "findings: %+v", report.Findings)
+	row := s.one(report, infer.KindTypeMismatch)
+	s.Require().Equal(2, row.Count)
+	s.Require().Equal([]string{"bytes", "fixed32"}, row.Observed)
+	s.Require().Equal(&infer.Location{File: path, Line: 1}, row.First)
+}
+
+func (s *AgyTestSuite) fakeAgy(body string) string {
+	dir := s.T().TempDir()
+	executable := filepath.Join(dir, "agy")
+	script := "#!/bin/sh\n[ \"$#\" = 1 ] && [ \"$1\" = \"--version\" ] || exit 9\n" + body + "\n"
+	s.Require().NoError(os.WriteFile(executable, []byte(script), 0o755))
+	s.Require().NoError(os.Chmod(executable, 0o755))
+	s.T().Setenv("PATH", dir)
+	return executable
+}
+
+func (s *AgyTestSuite) linesIn(path string) int {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return 0
+	}
+	s.Require().NoError(err)
+	return len(strings.Fields(string(data)))
+}
+
+func (s *AgyTestSuite) stopProcessIn(pidFile string) {
+	data, err := os.ReadFile(pidFile)
+	if err != nil {
+		return
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil {
+		return
+	}
+	process, err := os.FindProcess(pid)
+	if err != nil {
+		return
+	}
+	_ = process.Kill()
+}
+
+func shellQuote(path string) string {
+	return "'" + strings.ReplaceAll(path, "'", `'\''`) + "'"
+}
+
+func metadataURL() string {
+	return "type.googleapis.com/" + string((&cortexpb.CortexStepMetadata{}).ProtoReflect().Descriptor().FullName())
+}
+
+func mismatchedGenerationVersion(wireType protowire.Type) []byte {
+	return unknown(stepGenerationVersionField, wireType)
+}
+
+func stepWithMetadata(metadata []byte) []byte {
+	return protowire.AppendBytes(protowire.AppendTag(nil, metadataField, protowire.BytesType), metadata)
 }

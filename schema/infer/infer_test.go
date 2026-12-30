@@ -11,7 +11,8 @@ import (
 
 	"github.com/stretchr/testify/suite"
 
-	"github.com/abrosimov/ergaleia/internal/schema/infer"
+	claudeharness "github.com/abrosimov/ergaleia/harness/claude"
+	"github.com/abrosimov/ergaleia/schema/infer"
 )
 
 const (
@@ -33,25 +34,8 @@ func (s *RunTestSuite) marked(name string) string {
 	return claudeRecord("user", claudeVersion, member(name, "1"))
 }
 
-func (s *RunTestSuite) markedCodex(name string) string {
-	return codexMeta(codexVersion, member(name, "1"))
-}
-
 func (s *RunTestSuite) markersOf(report *infer.Report) []string {
 	return keyPathsOf(ofKind(report, infer.KindNewKey))
-}
-
-func (s *RunTestSuite) TestVendorsListsClaudeAndCodex() {
-	s.Require().Equal([]string{claude, codex}, infer.Vendors())
-}
-
-func (s *RunTestSuite) TestRunRejectsAnUnknownVendor() {
-	path := s.write("a.jsonl", s.marked("m"))
-
-	report, err := infer.Run(s.T().Context(), infer.Options{Vendor: "gemini", Paths: []string{path}})
-
-	s.Require().ErrorIs(err, infer.ErrUnknownVendor)
-	s.Require().Nil(report)
 }
 
 func (s *RunTestSuite) TestRunFailsForAMissingPath() {
@@ -63,7 +47,7 @@ func (s *RunTestSuite) TestRunFailsForAMissingPath() {
 		"missing parent": {filepath.Join(s.dir, "nope", "x.jsonl")},
 	} {
 		s.Run(name, func() {
-			report, err := infer.Run(s.T().Context(), infer.Options{Vendor: claude, Paths: paths})
+			report, err := infer.Run(s.T().Context(), claudeharness.New(), infer.Options{Paths: paths})
 
 			s.Require().ErrorIs(err, fs.ErrNotExist)
 			s.Require().Nil(report)
@@ -76,7 +60,7 @@ func (s *RunTestSuite) TestRunWithACancelledContextFailsBeforeReadingAFile() {
 	ctx, cancel := context.WithCancel(s.T().Context())
 	cancel()
 
-	report, err := infer.Run(ctx, infer.Options{Vendor: claude, Paths: []string{path}})
+	report, err := infer.Run(ctx, claudeharness.New(), infer.Options{Paths: []string{path}})
 
 	s.Require().ErrorIs(err, context.Canceled)
 	s.Require().Nil(report)
@@ -102,41 +86,6 @@ func (s *RunTestSuite) TestAnEmptyFileIsReadWithoutFindings() {
 	s.Require().Equal(1, report.Files)
 	s.Require().Equal(0, report.Records)
 	s.Require().Empty(report.Findings)
-}
-
-func (s *RunTestSuite) TestAClaudeDirectoryYieldsSessionAndSubagentLogsOnly() {
-	s.write("projects/proj/"+sessionFile, s.marked("session"))
-	s.write("projects/proj/"+strings.TrimSuffix(sessionFile, ".jsonl")+"/subagents/agent-a.jsonl", s.marked("subagent"))
-	s.write("projects/proj/"+strings.TrimSuffix(sessionFile, ".jsonl")+"/workflows/x/journal.jsonl", s.marked("journal"))
-	s.write("projects/proj/notes.jsonl", s.marked("notes"))
-	s.write("projects/proj/"+sessionFile+".bak", s.marked("backup"))
-	s.write("projects/proj/"+sessionFile+".txt", s.marked("text"))
-
-	report := s.run(claude, filepath.Join(s.dir, "projects"))
-
-	s.Require().Equal(2, report.Files)
-	s.Require().Equal([]string{"session", "subagent"}, s.markersOf(report))
-}
-
-func (s *RunTestSuite) TestACodexDirectoryYieldsRolloutLogsOnly() {
-	s.write("sessions/2026/12/29/rollout-2026-12-29T10-00-00-abc.jsonl", s.markedCodex("rollout"))
-	s.write("sessions/2026/12/29/other.jsonl", s.markedCodex("other"))
-	s.write("sessions/agent-x.jsonl", s.markedCodex("agent"))
-	s.write("sessions/"+sessionFile, s.markedCodex("uuid"))
-	s.write("sessions/rollout-1.jsonl.gz", s.markedCodex("gzip"))
-
-	report := s.run(codex, filepath.Join(s.dir, "sessions"))
-
-	s.Require().Equal(1, report.Files)
-	s.Require().Equal([]string{"rollout"}, s.markersOf(report))
-}
-
-func (s *RunTestSuite) TestAClaudeDirectoryIsNotReadAsCodexLogs() {
-	s.write("projects/"+sessionFile, s.marked("session"))
-
-	report := s.run(codex, filepath.Join(s.dir, "projects"))
-
-	s.Require().Equal(0, report.Files)
 }
 
 func (s *RunTestSuite) TestAnExplicitFileIsReadWhateverItIsNamed() {
@@ -301,7 +250,7 @@ func (s *RunTestSuite) TestADanglingSymlinkNamedOnTheCommandLineFails() {
 		"after a file": {good, dangling},
 	} {
 		s.Run(name, func() {
-			report, err := infer.Run(s.T().Context(), infer.Options{Vendor: claude, Paths: paths})
+			report, err := infer.Run(s.T().Context(), claudeharness.New(), infer.Options{Paths: paths})
 
 			s.Require().ErrorIs(err, fs.ErrNotExist)
 			s.Require().Nil(report)
@@ -314,7 +263,7 @@ func (s *RunTestSuite) TestASymlinkLoopMetWhileWalkingADirectoryAbortsTheRunWith
 	loop := filepath.Join(s.dir, "projects", sessionFile)
 	s.Require().NoError(os.Symlink(loop, loop))
 
-	report, err := infer.Run(s.T().Context(), infer.Options{Vendor: claude, Paths: []string{filepath.Dir(good)}})
+	report, err := infer.Run(s.T().Context(), claudeharness.New(), infer.Options{Paths: []string{filepath.Dir(good)}})
 
 	s.Require().ErrorIs(err, syscall.ELOOP)
 	s.Require().Nil(report)
@@ -503,18 +452,6 @@ func (s *RunTestSuite) TestAnInvalidLineOfSeveralMegabytesIsReportedAtItsLine() 
 	s.Require().Equal(2, s.newKey(report, "after").First.Line)
 }
 
-func (s *RunTestSuite) TestAVersionFreeLineOfSeveralMegabytesStillFindsTheFilesVersion() {
-	huge := strings.Repeat("a", bigLine)
-	path := s.write("a.jsonl",
-		claudeRecord("user", "", member("cwd", str(huge)), member("zzz", "1")),
-		claudeRecord("user", "2.1.200"),
-	)
-
-	report := s.run(claude, path)
-
-	s.Require().Equal("2.1.200", s.newKey(report, "zzz").AppVersion)
-}
-
 func (s *RunTestSuite) TestJSONNestedBeyondTheLimitIsInvalidAndTheLimitItselfIsRead() {
 	const limit = 10_000
 	objects := func(levels int) string {
@@ -560,20 +497,6 @@ func (s *RunTestSuite) TestJSONNestedBeyondTheLimitIsInvalidAndTheLimitItselfIsR
 			s.Require().True(row.Drift)
 		})
 	}
-}
-
-func (s *RunTestSuite) TestAVersionFreeLineNestedBeyondTheLimitDoesNotHideTheFilesVersion() {
-	deep := strings.Repeat(`{"a":`, 20_000) + "1" + strings.Repeat("}", 20_000)
-	path := s.write("a.jsonl",
-		deep,
-		claudeRecord("user", "", member("zzz", "1")),
-		claudeRecord("user", "2.1.200"),
-	)
-
-	report := s.run(claude, path)
-
-	s.Require().Equal("2.1.200", s.newKey(report, "zzz").AppVersion)
-	s.Require().Equal(detailTooDeep, s.one(report, infer.KindInvalidJSON).Detail)
 }
 
 func (s *RunTestSuite) TestAKeyRepeatedInsideOneRecordCountsTheRecordOnce() {

@@ -5,7 +5,7 @@ import (
 
 	"github.com/stretchr/testify/suite"
 
-	"github.com/abrosimov/ergaleia/internal/schema/infer"
+	"github.com/abrosimov/ergaleia/schema/infer"
 )
 
 const (
@@ -101,72 +101,6 @@ func (s *VersionTestSuite) TestCodexVersionsResolveThroughTheCatalogue() {
 	})
 }
 
-func (s *VersionTestSuite) TestACodexRolloutWithoutSessionMetaIsUnresolved() {
-	path := s.write("rollout-a.jsonl",
-		codexRecord("turn_context", object(member("turn_id", str("t")))),
-		codexRecord("compacted", object(member("message", str("m")))),
-	)
-
-	report := s.run(codex, path)
-
-	row := s.one(report, infer.KindUnresolvedVersion)
-	s.Require().Equal(2, row.Count)
-	s.Require().Equal(reasonNoVersion, row.Detail)
-	s.Require().Equal("payload.cli_version", row.KeyPath)
-	s.Require().Equal(1, row.First.Line)
-}
-
-func (s *VersionTestSuite) TestCodexLinesAfterSessionMetaResolveThroughItsVersion() {
-	path := s.write("rollout-a.jsonl",
-		codexMeta(codexVersion),
-		codexRecord("turn_context", object(member("turn_id", str("t")), member("extra", "1")), member("topExtra", "1")),
-	)
-
-	report := s.run(codex, path)
-
-	s.Require().Empty(ofKind(report, infer.KindUnresolvedVersion))
-	s.Require().Equal(codexVersion, s.newKey(report, "topExtra").AppVersion)
-	s.Require().Equal(codexVersion, s.newKey(report, "payload.extra").AppVersion)
-}
-
-func (s *VersionTestSuite) TestARecordWithoutAVersionTakesTheLastOneSeenEarlierInItsFile() {
-	path := s.write("a.jsonl",
-		claudeRecord("user", claudeVersion),
-		claudeRecord("user", "2.1.200"),
-		claudeRecord("user", "", member("zzz", "1")),
-	)
-
-	report := s.run(claude, path)
-
-	s.Require().Equal("2.1.200", s.newKey(report, "zzz").AppVersion)
-}
-
-func (s *VersionTestSuite) TestARecordWithoutAVersionBeforeAnyTakesTheFirstOneInItsFile() {
-	path := s.write("a.jsonl",
-		claudeRecord("user", "", member("zzz", "1")),
-		claudeRecord("user", "2.1.200"),
-		claudeRecord("user", claudeVersion),
-	)
-
-	report := s.run(claude, path)
-
-	s.Require().Equal("2.1.200", s.newKey(report, "zzz").AppVersion)
-}
-
-func (s *VersionTestSuite) TestTheFirstVersionIsFoundPastInvalidAndBlankLines() {
-	path := s.write("a.jsonl",
-		"not json",
-		"",
-		"[1]",
-		claudeRecord("user", "", member("zzz", "1")),
-		claudeRecord("user", "2.1.200"),
-	)
-
-	report := s.run(claude, path)
-
-	s.Require().Equal("2.1.200", s.newKey(report, "zzz").AppVersion)
-}
-
 func (s *VersionTestSuite) TestAnUnresolvableFileVersionIsInheritedAndReported() {
 	path := s.write("a.jsonl",
 		claudeRecord("user", "2.1.100"),
@@ -179,27 +113,6 @@ func (s *VersionTestSuite) TestAnUnresolvableFileVersionIsInheritedAndReported()
 	s.Require().Equal("2.1.100", row.AppVersion)
 	s.Require().Equal(2, row.Count)
 	s.Require().Empty(ofKind(report, infer.KindNewKey))
-}
-
-func (s *VersionTestSuite) TestAVersionNeverCrossesFromOneFileToAnother() {
-	versioned := s.write("a.jsonl", claudeRecord("user", claudeVersion))
-	bare := s.write("b.jsonl", claudeRecord("user", "", member("zzz", "1")))
-
-	for name, paths := range map[string][]string{
-		"versioned first": {versioned, bare},
-		"bare first":      {bare, versioned},
-	} {
-		s.Run(name, func() {
-			report := s.run(claude, paths...)
-
-			row := s.one(report, infer.KindUnresolvedVersion)
-			s.Require().Empty(row.AppVersion)
-			s.Require().Equal(reasonNoVersion, row.Detail)
-			s.Require().Equal(1, row.Count)
-			s.Require().Equal(bare, row.First.File)
-			s.Require().Empty(ofKind(report, infer.KindNewKey))
-		})
-	}
 }
 
 func (s *VersionTestSuite) TestDifferentVersionsInOneFileGiveSeparateRows() {

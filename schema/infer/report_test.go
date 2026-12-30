@@ -11,7 +11,7 @@ import (
 
 	"github.com/stretchr/testify/suite"
 
-	"github.com/abrosimov/ergaleia/internal/schema/infer"
+	"github.com/abrosimov/ergaleia/schema/infer"
 )
 
 var errSink = errors.New("sink failed")

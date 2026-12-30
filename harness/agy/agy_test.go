@@ -1,0 +1,728 @@
+package agy_test
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/suite"
+	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
+
+	// Registers the pure-Go SQLite driver as "sqlite".
+	_ "modernc.org/sqlite"
+
+	geminicoder "github.com/abrosimov/ergaleia-proto/ergaleia/third_party/antigravity/v1_6_4/third_party/gemini_coder/proto"
+	cortexpb "github.com/abrosimov/ergaleia-proto/ergaleia/third_party/antigravity/v1_6_4/third_party/jetski/cortex_pb"
+
+	"github.com/abrosimov/ergaleia/harness"
+	"github.com/abrosimov/ergaleia/harness/agy"
+	"github.com/abrosimov/ergaleia/schema/infer"
+)
+
+const (
+	assumedVersion = "1.6.4"
+	revision       = "v1_6_4"
+	stepMessage    = "antigravity.v1_6_4.gemini_coder.Step"
+
+	conversationID = "0a1b2c3d-4e5f-6789-abcd-ef0123456789"
+	unknownNumber  = protowire.Number(999)
+
+	metadataField             = protowire.Number(5)
+	completedInteractionField = protowire.Number(147)
+
+	createSteps = `CREATE TABLE steps (
+		idx INTEGER PRIMARY KEY,
+		step_format INTEGER NOT NULL DEFAULT 0,
+		step_payload BLOB,
+		step_type INTEGER
+	)`
+	rowsToCancelWithin = 5
+)
+
+var errStop = errors.New("stop here")
+
+type step struct {
+	idx     int64
+	format  int64
+	payload []byte
+	null    bool
+}
+
+type AgyTestSuite struct {
+	suite.Suite
+	dir string
+}
+
+func TestAgyTestSuite(t *testing.T) {
+	suite.Run(t, new(AgyTestSuite))
+}
+
+func (s *AgyTestSuite) SetupTest() {
+	s.dir = s.T().TempDir()
+}
+
+func (s *AgyTestSuite) SetupSubTest() {
+	s.dir = s.T().TempDir()
+}
+
+func inSequence(payloads ...[]byte) []step {
+	steps := make([]step, 0, len(payloads))
+	for i, payload := range payloads {
+		steps = append(steps, step{idx: int64(i), payload: payload})
+	}
+	return steps
+}
+
+func (s *AgyTestSuite) insert(db *sql.DB, st step) {
+	var err error
+	if st.null {
+		_, err = db.Exec("INSERT INTO steps (idx, step_format, step_payload, step_type) VALUES (?, ?, NULL, 5)", st.idx, st.format)
+	} else {
+		_, err = db.Exec("INSERT INTO steps (idx, step_format, step_payload, step_type) VALUES (?, ?, ?, 5)", st.idx, st.format, st.payload)
+	}
+	s.Require().NoError(err)
+}
+
+func (s *AgyTestSuite) conversationIn(dir, name string, steps ...step) string {
+	path := filepath.Join(dir, name)
+	db, err := sql.Open("sqlite", path)
+	s.Require().NoError(err)
+	db.SetMaxOpenConns(1)
+	_, err = db.Exec(createSteps)
+	s.Require().NoError(err)
+	_, err = db.Exec("BEGIN")
+	s.Require().NoError(err)
+	for _, st := range steps {
+		s.insert(db, st)
+	}
+	_, err = db.Exec("COMMIT")
+	s.Require().NoError(err)
+	s.Require().NoError(db.Close())
+	return path
+}
+
+func (s *AgyTestSuite) conversation(name string, steps ...step) string {
+	return s.conversationIn(s.dir, name, steps...)
+}
+
+func (s *AgyTestSuite) walConversation(dir string, steps ...step) string {
+	path := filepath.Join(dir, conversationID+".db")
+	db, err := sql.Open("sqlite", "file:"+path+"?_pragma=journal_mode(WAL)&_pragma=wal_autocheckpoint(0)")
+	s.Require().NoError(err)
+	db.SetMaxOpenConns(1)
+	s.T().Cleanup(func() { s.Require().NoError(db.Close()) })
+	_, err = db.Exec(createSteps)
+	s.Require().NoError(err)
+	for _, st := range steps {
+		s.insert(db, st)
+	}
+	info, err := os.Stat(path + "-wal")
+	s.Require().NoError(err)
+	s.Require().Positive(info.Size())
+	return path
+}
+
+func (s *AgyTestSuite) steps(path string) []harness.Record {
+	var records []harness.Record
+	err := agy.New().ReadLog(s.T().Context(), path, func(r harness.Record) error {
+		records = append(records, r)
+		return nil
+	})
+	s.Require().NoError(err)
+	return records
+}
+
+func (s *AgyTestSuite) inferred(paths ...string) *infer.Report {
+	report, err := infer.Run(s.T().Context(), agy.New(), infer.Options{Paths: paths, AssumeHarnessVersion: assumedVersion})
+	s.Require().NoError(err)
+	return report
+}
+
+func (s *AgyTestSuite) snapshot(dir string) map[string]string {
+	entries, err := os.ReadDir(dir)
+	s.Require().NoError(err)
+	state := map[string]string{}
+	for _, entry := range entries {
+		info, err := entry.Info()
+		s.Require().NoError(err)
+		data, err := os.ReadFile(filepath.Join(dir, entry.Name()))
+		s.Require().NoError(err)
+		sum := sha256.Sum256(data)
+		state[entry.Name()] = strconv.FormatInt(info.Size(), 10) + " " + info.ModTime().String() + " " + hex.EncodeToString(sum[:])
+	}
+	return state
+}
+
+func ofKind(report *infer.Report, kind infer.Kind) []infer.Finding {
+	var found []infer.Finding
+	for _, f := range report.Findings {
+		if f.Kind == kind {
+			found = append(found, f)
+		}
+	}
+	return found
+}
+
+func (s *AgyTestSuite) one(report *infer.Report, kind infer.Kind) infer.Finding {
+	found := ofKind(report, kind)
+	s.Require().Len(found, 1, "findings of kind %s: %v", kind, found)
+	return found[0]
+}
+
+func cleanStep() []byte {
+	payload, err := proto.Marshal(&geminicoder.Step{Metadata: &cortexpb.CortexStepMetadata{StepGenerationVersion: 3}})
+	if err != nil {
+		panic(err)
+	}
+	return payload
+}
+
+func unknown(number protowire.Number, wireType protowire.Type) []byte {
+	b := protowire.AppendTag(nil, number, wireType)
+	switch wireType {
+	case protowire.VarintType:
+		return protowire.AppendVarint(b, 1)
+	case protowire.Fixed32Type:
+		return protowire.AppendFixed32(b, 1)
+	case protowire.Fixed64Type:
+		return protowire.AppendFixed64(b, 1)
+	case protowire.BytesType:
+		return protowire.AppendBytes(b, []byte("x"))
+	case protowire.StartGroupType:
+		return protowire.AppendGroup(b, number, protowire.AppendVarint(protowire.AppendTag(nil, 1, protowire.VarintType), 1))
+	default:
+		panic("unsupported wire type")
+	}
+}
+
+func withUnknown(payload []byte, extra ...[]byte) []byte {
+	out := slices.Clone(payload)
+	for _, e := range extra {
+		out = append(out, e...)
+	}
+	return out
+}
+
+func withNestedUnknown() []byte {
+	metadata, err := proto.Marshal(&cortexpb.CortexStepMetadata{StepGenerationVersion: 3})
+	if err != nil {
+		panic(err)
+	}
+	metadata = append(metadata, unknown(unknownNumber, protowire.VarintType)...)
+	return protowire.AppendBytes(protowire.AppendTag(nil, metadataField, protowire.BytesType), metadata)
+}
+
+func withUnknownInEachInteraction(count int) []byte {
+	var payload []byte
+	for range count {
+		payload = protowire.AppendBytes(protowire.AppendTag(payload, completedInteractionField, protowire.BytesType),
+			unknown(unknownNumber, protowire.VarintType))
+	}
+	return payload
+}
+
+func (s *AgyTestSuite) TestTheHarnessIsAntigravity() {
+	h := agy.New()
+
+	s.Require().Equal("antigravity", h.Name())
+	s.Require().Equal("<cascade_id>.db conversations of Antigravity (agy)", h.Describe())
+}
+
+func (s *AgyTestSuite) TestIsLogAcceptsConversationDatabasesOnly() {
+	cases := map[string]bool{
+		conversationID + ".db":                                        true,
+		"00000000-0000-0000-0000-000000000000.db":                     true,
+		"conversation_summaries.db":                                   false,
+		"notes.db":                                                    false,
+		conversationID + ".db-wal":                                    false,
+		conversationID + ".db-shm":                                    false,
+		conversationID + ".db.bak":                                    false,
+		conversationID + ".sqlite":                                    false,
+		conversationID + ".jsonl":                                     false,
+		strings.ToUpper(conversationID) + ".db":                       false,
+		strings.ReplaceAll(conversationID, "-", "") + ".db":           false,
+		"x" + conversationID + ".db":                                  false,
+		"0a1b2c3d-4e5f-6789-abcd-ef0123456789":                        false,
+		"0a1b2c3d-4e5f-6789-abcd-ef012345678g.db":                     false,
+		"0a1b2c3d-4e5f-6789-abcd-ef01234567890.db":                    false,
+		"11111111-2222-3333-4444-555555555555.jsonl":                  false,
+		"rollout-2026-12-29T10-00-00-abc.jsonl":                       false,
+		"":                                                            false,
+		"sub/" + conversationID + ".db":                               false,
+		conversationID + ".db\n":                                      false,
+		strings.Replace(conversationID, "-", "_", 1) + ".db":          false,
+		"0a1b2c3d-4e5f-6789-abcd-ef0123456789-extra.db":               false,
+		"agent-0a1b2c3d-4e5f-6789-abcd-ef0123456789.db":               false,
+		"0A1B2C3D-4E5F-6789-ABCD-EF0123456789.db":                     false,
+		strings.Repeat("0", 8) + "-" + strings.Repeat("0", 4) + ".db": false,
+	}
+	h := agy.New()
+	for name, want := range cases {
+		s.Run(name, func() {
+			s.Require().Equal(want, h.IsLog(name))
+		})
+	}
+}
+
+func (s *AgyTestSuite) TestReadLogVisitsTheStepsInIdxOrderWithLineIdxPlusOne() {
+	first, second, third := cleanStep(), withNestedUnknown(), unknown(unknownNumber, protowire.VarintType)
+	path := s.conversation(conversationID+".db",
+		step{idx: 5, payload: third},
+		step{idx: 0, payload: first},
+		step{idx: 2, payload: second},
+	)
+
+	records := s.steps(path)
+
+	s.Require().Len(records, 3)
+	s.Require().Equal([]int{1, 3, 6}, []int{records[0].Line, records[1].Line, records[2].Line})
+	s.Require().Equal(first, records[0].Proto)
+	s.Require().Equal(second, records[1].Proto)
+	s.Require().Equal(third, records[2].Proto)
+	for _, r := range records {
+		s.Require().Nil(r.JSON)
+		s.Require().NoError(r.Err)
+	}
+}
+
+func (s *AgyTestSuite) TestANullOrZeroLengthPayloadIsAnEmptyNonNilStep() {
+	path := s.conversation(conversationID+".db",
+		step{idx: 0, null: true},
+		step{idx: 1, payload: []byte{}},
+	)
+
+	records := s.steps(path)
+
+	s.Require().Len(records, 2)
+	for _, r := range records {
+		s.Require().NotNil(r.Proto)
+		s.Require().Empty(r.Proto)
+		s.Require().NoError(r.Err)
+	}
+}
+
+func (s *AgyTestSuite) TestAStepFormatThatIsNotAStepMessageIsAnErrorRecordWithoutTheBytes() {
+	path := s.conversation(conversationID+".db",
+		step{idx: 0, format: 1, payload: cleanStep()},
+		step{idx: 1, format: -1, null: true},
+		step{idx: 2, format: 7, payload: []byte{0xff}},
+		step{idx: 3, format: 0, payload: cleanStep()},
+	)
+
+	records := s.steps(path)
+
+	s.Require().Len(records, 4)
+	s.Require().EqualError(records[0].Err, "step_format 1 is not a step message")
+	s.Require().EqualError(records[1].Err, "step_format -1 is not a step message")
+	s.Require().EqualError(records[2].Err, "step_format 7 is not a step message")
+	for _, r := range records[:3] {
+		s.Require().Nil(r.Proto)
+		s.Require().Nil(r.JSON)
+	}
+	s.Require().NoError(records[3].Err)
+	s.Require().NotNil(records[3].Proto)
+}
+
+func (s *AgyTestSuite) TestAConversationWithoutStepsVisitsNothing() {
+	path := s.conversation(conversationID + ".db")
+
+	s.Require().Empty(s.steps(path))
+}
+
+func (s *AgyTestSuite) TestReadLogStopsAtTheFirstErrorTheVisitReturns() {
+	path := s.conversation(conversationID+".db", inSequence(cleanStep(), cleanStep(), cleanStep(), cleanStep())...)
+	visited := 0
+
+	err := agy.New().ReadLog(s.T().Context(), path, func(harness.Record) error {
+		visited++
+		if visited == 2 {
+			return errStop
+		}
+		return nil
+	})
+
+	s.Require().ErrorIs(err, errStop)
+	s.Require().Equal(2, visited)
+}
+
+func (s *AgyTestSuite) TestReadLogStopsWithAWrappedCancellationWhenTheContextIsCancelledMidFile() {
+	payloads := make([][]byte, rowsToCancelWithin)
+	for i := range payloads {
+		payloads[i] = cleanStep()
+	}
+	path := s.conversation(conversationID+".db", inSequence(payloads...)...)
+	ctx, cancel := context.WithCancel(s.T().Context())
+	visited := 0
+
+	err := agy.New().ReadLog(ctx, path, func(harness.Record) error {
+		visited++
+		if visited == 2 {
+			cancel()
+		}
+		return nil
+	})
+
+	s.Require().ErrorIs(err, context.Canceled, "visited %d of %d steps after cancelling at the second", visited, rowsToCancelWithin)
+	s.Require().ErrorContains(err, path)
+	s.Require().Less(visited, rowsToCancelWithin)
+}
+
+func (s *AgyTestSuite) TestReadLogWithAContextCancelledBeforeVisitsNothing() {
+	path := s.conversation(conversationID+".db", inSequence(cleanStep())...)
+	ctx, cancel := context.WithCancel(s.T().Context())
+	cancel()
+	visited := 0
+
+	err := agy.New().ReadLog(ctx, path, func(harness.Record) error {
+		visited++
+		return nil
+	})
+
+	s.Require().ErrorIs(err, context.Canceled)
+	s.Require().Zero(visited)
+}
+
+func (s *AgyTestSuite) TestReadLogFailsForAConversationItCannotRead() {
+	notDatabase := filepath.Join(s.dir, "garbage.db")
+	s.Require().NoError(os.WriteFile(notDatabase, []byte(strings.Repeat("this is not a database ", 100)), 0o644))
+	noSteps := filepath.Join(s.dir, "other.db")
+	db, err := sql.Open("sqlite", noSteps)
+	s.Require().NoError(err)
+	_, err = db.Exec("CREATE TABLE other (x INTEGER)")
+	s.Require().NoError(err)
+	s.Require().NoError(db.Close())
+	missing := filepath.Join(s.dir, "missing.db")
+
+	for name, path := range map[string]string{"not a database": notDatabase, "no steps table": noSteps} {
+		s.Run(name, func() {
+			err := agy.New().ReadLog(s.T().Context(), path, func(harness.Record) error {
+				s.Require().Fail("nothing to visit")
+				return nil
+			})
+
+			s.Require().Error(err)
+			s.Require().ErrorContains(err, path)
+		})
+	}
+	err = agy.New().ReadLog(s.T().Context(), missing, func(harness.Record) error { return nil })
+	s.Require().ErrorIs(err, fs.ErrNotExist)
+}
+
+func (s *AgyTestSuite) TestReadingAConversationLeavesItsDirectoryUntouched() {
+	path := s.conversation(conversationID+".db", inSequence(cleanStep(), withNestedUnknown())...)
+	before := s.snapshot(s.dir)
+
+	s.Require().Len(s.steps(path), 2)
+	s.Require().Len(s.steps(path), 2)
+
+	s.Require().Equal(before, s.snapshot(s.dir))
+}
+
+func (s *AgyTestSuite) TestAConversationWithAWriteAheadLogIsReadFromACopyAndLeftUntouched() {
+	path := s.walConversation(s.dir, inSequence(cleanStep(), withNestedUnknown())...)
+	onlyTheDatabase := filepath.Join(s.T().TempDir(), conversationID+".db")
+	data, err := os.ReadFile(path)
+	s.Require().NoError(err)
+	s.Require().NoError(os.WriteFile(onlyTheDatabase, data, 0o644))
+	s.Require().Error(agy.New().ReadLog(s.T().Context(), onlyTheDatabase, func(harness.Record) error { return nil }),
+		"the rows must live in the write-ahead log alone for this test to tell the copy from the original")
+	before := s.snapshot(s.dir)
+	tmp := s.T().TempDir()
+	s.T().Setenv("TMPDIR", tmp)
+	var copies []string
+
+	var lines []int
+	err = agy.New().ReadLog(s.T().Context(), path, func(r harness.Record) error {
+		lines = append(lines, r.Line)
+		found, globErr := filepath.Glob(filepath.Join(tmp, "ergaleia-agy-*"))
+		s.Require().NoError(globErr)
+		copies = found
+		return nil
+	})
+
+	s.Require().NoError(err)
+	s.Require().Equal([]int{1, 2}, lines)
+	s.Require().Len(copies, 1)
+	s.Require().Equal(before, s.snapshot(s.dir))
+	left, err := os.ReadDir(tmp)
+	s.Require().NoError(err)
+	s.Require().Empty(left)
+}
+
+func (s *AgyTestSuite) TestAWriteAheadLogBesideTheTargetOfALinkIsFound() {
+	target := s.walConversation(s.T().TempDir(), inSequence(cleanStep(), cleanStep(), cleanStep())...)
+	link := filepath.Join(s.dir, conversationID+".db")
+	s.Require().NoError(os.Symlink(target, link))
+
+	s.Require().Len(s.steps(link), 3)
+}
+
+func (s *AgyTestSuite) TestTheCopyOfAConversationWithAWriteAheadLogIsRemovedWhenReadingFails() {
+	path := s.walConversation(s.dir, inSequence(cleanStep(), cleanStep())...)
+	tmp := s.T().TempDir()
+	s.T().Setenv("TMPDIR", tmp)
+
+	err := agy.New().ReadLog(s.T().Context(), path, func(harness.Record) error { return errStop })
+
+	s.Require().ErrorIs(err, errStop)
+	left, readErr := os.ReadDir(tmp)
+	s.Require().NoError(readErr)
+	s.Require().Empty(left)
+}
+
+func (s *AgyTestSuite) TestCleanStepsOfTheAssumedVersionReportNoDrift() {
+	path := s.conversation(conversationID+".db",
+		step{idx: 0, payload: cleanStep()},
+		step{idx: 1, null: true},
+		step{idx: 4, payload: cleanStep()},
+	)
+
+	report := s.inferred(path)
+
+	s.Require().Equal("antigravity", report.Vendor)
+	s.Require().Equal(1, report.Files)
+	s.Require().Equal(3, report.Records)
+	s.Require().Empty(report.Findings)
+	s.Require().False(report.Drift())
+}
+
+func (s *AgyTestSuite) TestAnUnknownFieldAtTheTopLevelIsCountedOncePerStepWithEveryWireTypeSeen() {
+	path := s.conversation(conversationID+".db",
+		step{idx: 0, payload: cleanStep()},
+		step{idx: 1, payload: withUnknown(cleanStep(), unknown(unknownNumber, protowire.VarintType))},
+		step{idx: 2, payload: withUnknown(cleanStep(),
+			unknown(unknownNumber, protowire.VarintType),
+			unknown(unknownNumber, protowire.VarintType),
+			unknown(unknownNumber, protowire.Fixed32Type))},
+	)
+
+	report := s.inferred(path)
+
+	row := s.one(report, infer.KindUnknownField)
+	s.Require().Equal(stepMessage, row.Message)
+	s.Require().Equal("999", row.KeyPath)
+	s.Require().Equal([]string{"fixed32", "varint"}, row.Observed)
+	s.Require().Equal(2, row.Count)
+	s.Require().Equal(assumedVersion, row.AppVersion)
+	s.Require().Equal(revision, row.Revision)
+	s.Require().True(row.Drift)
+	s.Require().Equal(&infer.Location{File: path, Line: 2}, row.First)
+	s.Require().Equal(3, report.Records)
+	s.Require().True(report.Drift())
+}
+
+func (s *AgyTestSuite) TestAnUnknownFieldInANestedMessageIsNamedByItsPathAndMessage() {
+	path := s.conversation(conversationID+".db",
+		step{idx: 0, payload: withNestedUnknown()},
+		step{idx: 1, payload: withNestedUnknown()},
+	)
+	metadata := (&cortexpb.CortexStepMetadata{}).ProtoReflect().Descriptor().FullName()
+
+	report := s.inferred(path)
+
+	row := s.one(report, infer.KindUnknownField)
+	s.Require().Equal(string(metadata), row.Message)
+	s.Require().Equal("metadata.999", row.KeyPath)
+	s.Require().Equal([]string{"varint"}, row.Observed)
+	s.Require().Equal(2, row.Count)
+	s.Require().Equal(&infer.Location{File: path, Line: 1}, row.First)
+}
+
+func (s *AgyTestSuite) TestTheSameUnknownNumberAtTwoLevelsGivesTwoRows() {
+	payload := withUnknown(withNestedUnknown(), unknown(unknownNumber, protowire.VarintType))
+	path := s.conversation(conversationID+".db", inSequence(payload)...)
+
+	report := s.inferred(path)
+
+	metadata := (&cortexpb.CortexStepMetadata{}).ProtoReflect().Descriptor().FullName()
+
+	rows := ofKind(report, infer.KindUnknownField)
+	s.Require().Len(rows, 2)
+	byPath := map[string]infer.Finding{rows[0].KeyPath: rows[0], rows[1].KeyPath: rows[1]}
+	s.Require().Equal(stepMessage, byPath["999"].Message)
+	s.Require().Equal(string(metadata), byPath["metadata.999"].Message)
+	s.Require().Equal(1, byPath["999"].Count)
+	s.Require().Equal(1, byPath["metadata.999"].Count)
+}
+
+func (s *AgyTestSuite) TestAnUnknownFieldInEachElementOfARepeatedMessageIsCountedOncePerStep() {
+	path := s.conversation(conversationID+".db",
+		step{idx: 0, payload: withUnknownInEachInteraction(3)},
+		step{idx: 1, payload: withUnknownInEachInteraction(1)},
+	)
+	interaction := (&cortexpb.CompletedInteraction{}).ProtoReflect().Descriptor().FullName()
+
+	report := s.inferred(path)
+
+	row := s.one(report, infer.KindUnknownField)
+	s.Require().Equal("completed_interactions[].999", row.KeyPath)
+	s.Require().Equal(string(interaction), row.Message)
+	s.Require().Equal(2, row.Count)
+}
+
+func (s *AgyTestSuite) TestEachWireTypeOfAnUnknownFieldIsNamed() {
+	cases := map[string]protowire.Type{
+		"varint":  protowire.VarintType,
+		"fixed32": protowire.Fixed32Type,
+		"fixed64": protowire.Fixed64Type,
+		"bytes":   protowire.BytesType,
+		"group":   protowire.StartGroupType,
+	}
+	for name, wireType := range cases {
+		s.Run(name, func() {
+			path := s.conversation(conversationID+".db", inSequence(withUnknown(cleanStep(), unknown(unknownNumber, wireType)))...)
+
+			report := s.inferred(path)
+
+			row := s.one(report, infer.KindUnknownField)
+			s.Require().Equal([]string{name}, row.Observed)
+			s.Require().Equal("999", row.KeyPath)
+		})
+	}
+}
+
+func (s *AgyTestSuite) TestAGarbagePayloadIsUndecodableAtItsLine() {
+	path := s.conversation(conversationID+".db",
+		step{idx: 0, payload: cleanStep()},
+		step{idx: 1, payload: []byte{0xff, 0xff, 0xff}},
+		step{idx: 2, payload: []byte{0xff, 0xff, 0xff}},
+	)
+
+	report := s.inferred(path)
+
+	row := s.one(report, infer.KindUndecodable)
+	s.Require().NotEmpty(row.Detail)
+	s.Require().Equal(stepMessage, row.Message)
+	s.Require().Equal(assumedVersion, row.AppVersion)
+	s.Require().Equal(revision, row.Revision)
+	s.Require().Equal(2, row.Count)
+	s.Require().Equal(&infer.Location{File: path, Line: 2}, row.First)
+	s.Require().True(row.Drift)
+	s.Require().Empty(ofKind(report, infer.KindUnknownField))
+}
+
+func (s *AgyTestSuite) TestAStepFormatThatIsNotAStepMessageIsUndecodableWithoutAMessage() {
+	path := s.conversation(conversationID+".db",
+		step{idx: 0, payload: cleanStep()},
+		step{idx: 3, format: 7, payload: cleanStep()},
+	)
+
+	report := s.inferred(path)
+
+	row := s.one(report, infer.KindUndecodable)
+	s.Require().Equal("step_format 7 is not a step message", row.Detail)
+	s.Require().Equal(&infer.Location{File: path, Line: 4}, row.First)
+	s.Require().Empty(row.Message)
+	s.Require().Equal(1, row.Count)
+	s.Require().Equal(2, report.Records)
+}
+
+func (s *AgyTestSuite) TestADirectoryWalkReadsTheConversationDatabasesOnly() {
+	garbage := []byte(strings.Repeat("this is not a database ", 100))
+	s.conversation(conversationID+".db", inSequence(cleanStep())...)
+	nested := s.conversationIn(s.T().TempDir(), "11111111-2222-3333-4444-555555555555.db", inSequence(cleanStep(), cleanStep())...)
+	s.Require().NoError(os.MkdirAll(filepath.Join(s.dir, "sub"), 0o755))
+	s.Require().NoError(os.Rename(nested, filepath.Join(s.dir, "sub", filepath.Base(nested))))
+	linked := s.conversationIn(s.T().TempDir(), "elsewhere.db", inSequence(cleanStep(), cleanStep(), cleanStep())...)
+	s.Require().NoError(os.Symlink(linked, filepath.Join(s.dir, "22222222-3333-4444-5555-666666666666.db")))
+	s.Require().NoError(os.Symlink(filepath.Join(s.dir, "nowhere.db"), filepath.Join(s.dir, "33333333-4444-5555-6666-777777777777.db")))
+	for _, name := range []string{
+		"conversation_summaries.db",
+		"notes.db",
+		"ABCDEF01-2345-6789-ABCD-EF0123456789.db",
+		conversationID + ".db.bak",
+		conversationID + ".db-shm",
+	} {
+		s.Require().NoError(os.WriteFile(filepath.Join(s.dir, name), garbage, 0o644))
+	}
+
+	report := s.inferred(s.dir)
+
+	s.Require().Equal(3, report.Files)
+	s.Require().Equal(6, report.Records)
+	s.Require().Empty(report.Findings)
+}
+
+func (s *AgyTestSuite) TestAnExplicitFileIsReadWhateverItIsNamed() {
+	path := s.conversation("conversation_summaries.db", inSequence(cleanStep())...)
+
+	report := s.inferred(path)
+
+	s.Require().Equal(1, report.Files)
+	s.Require().Equal(1, report.Records)
+}
+
+func (s *AgyTestSuite) TestAConversationTwiceNamedIsReadOnce() {
+	path := s.conversation(conversationID+".db", inSequence(cleanStep(), cleanStep())...)
+
+	report := s.inferred(path, s.dir, path)
+
+	s.Require().Equal(1, report.Files)
+	s.Require().Equal(2, report.Records)
+}
+
+func (s *AgyTestSuite) TestWithoutAgyOnThePathEveryStepIsUnresolvedAtTheNotFoundKey() {
+	empty := s.T().TempDir()
+	notExecutable := s.T().TempDir()
+	s.Require().NoError(os.WriteFile(filepath.Join(notExecutable, "agy"), []byte("x"), 0o644))
+	asDirectory := s.T().TempDir()
+	s.Require().NoError(os.Mkdir(filepath.Join(asDirectory, "agy"), 0o755))
+	path := s.conversation(conversationID+".db", inSequence(cleanStep(), cleanStep(), withNestedUnknown())...)
+
+	for name, pathDir := range map[string]string{"an empty PATH directory": empty, "a file that is not executable": notExecutable, "a directory named agy": asDirectory} {
+		s.Run(name, func() {
+			s.T().Setenv("PATH", pathDir)
+			h := agy.New()
+
+			report, err := infer.Run(s.T().Context(), h, infer.Options{Paths: []string{path}})
+
+			s.Require().NoError(err)
+			s.Require().Equal("agy executable (not found on PATH)", h.VersionKey())
+			s.Require().Empty(h.Versions(path)(harness.Record{Line: 1, Proto: cleanStep()}))
+			row := s.one(report, infer.KindUnresolvedVersion)
+			s.Require().Equal("agy executable (not found on PATH)", row.KeyPath)
+			s.Require().Equal("no version in the record or its file", row.Detail)
+			s.Require().Empty(row.AppVersion)
+			s.Require().Equal(3, row.Count)
+			s.Require().True(row.Drift)
+			s.Require().Empty(ofKind(report, infer.KindUnknownField))
+		})
+	}
+}
+
+func (s *AgyTestSuite) TestAnAgyExecutableNoCatalogueEntryCarriesIsNamedWithItsPath() {
+	binDir := s.T().TempDir()
+	executable := filepath.Join(binDir, "agy")
+	s.Require().NoError(os.WriteFile(executable, []byte("not the agy the catalogue knows"), 0o755))
+	s.T().Setenv("PATH", binDir)
+	path := s.conversation(conversationID+".db", inSequence(cleanStep(), cleanStep())...)
+	h := agy.New()
+
+	report, err := infer.Run(s.T().Context(), h, infer.Options{Paths: []string{path}})
+
+	s.Require().NoError(err)
+	want := "sha256 of " + executable + " (in no catalogue entry)"
+	s.Require().Equal(want, h.VersionKey())
+	row := s.one(report, infer.KindUnresolvedVersion)
+	s.Require().Equal(want, row.KeyPath)
+	s.Require().Equal(2, row.Count)
+}
+
+func (s *AgyTestSuite) TestAnAssumedVersionNeedsNeitherAgyNorItsHash() {
+	s.T().Setenv("PATH", s.T().TempDir())
+	path := s.conversation(conversationID+".db", inSequence(cleanStep())...)
+
+	report := s.inferred(path)
+
+	s.Require().Empty(report.Findings)
+}

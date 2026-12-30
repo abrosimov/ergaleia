@@ -6,7 +6,7 @@ import (
 
 	"github.com/stretchr/testify/suite"
 
-	"github.com/abrosimov/ergaleia/internal/schema/infer"
+	"github.com/abrosimov/ergaleia/schema/infer"
 )
 
 type RevisionTestSuite struct {

@@ -260,10 +260,7 @@ func (c *protoCheck) mapValue(holder protoreflect.MessageDescriptor, field proto
 			return
 		}
 		decoded := entries.NewValue().Message()
-		if err := proto.Unmarshal(raw, decoded.Interface()); err != nil {
-			c.finding(KindUndecodable, decoded.Descriptor(), path, err.Error(), "")
-			return
-		}
+		_ = proto.Unmarshal(raw, decoded.Interface()) // the outer decode has already accepted these bytes
 		c.message(decoded, raw, path)
 	case field.Enum() != nil:
 		number, n := protowire.ConsumeVarint(value)

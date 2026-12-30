@@ -1,12 +1,18 @@
 package infer
 
 import (
+	"fmt"
 	"strconv"
 
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
+)
+
+const (
+	anyTypeURLField protoreflect.Name = "type_url"
+	anyValueField   protoreflect.Name = "value"
 )
 
 func (a *analysis) analyseStep(path, appVersion string, payload []byte, at *Location) {
@@ -61,6 +67,20 @@ type stepCheck struct {
 }
 
 func (c *stepCheck) message(m protoreflect.Message, path string) {
+	c.unknownFields(m, path)
+	if m.Descriptor().FullName() == anyMessage {
+		c.anyPayload(m, path)
+		return
+	}
+	m.Range(func(field protoreflect.FieldDescriptor, value protoreflect.Value) bool {
+		c.field(field, value, joinPath(path, fieldName(field)))
+		return true
+	})
+}
+
+// Decoding keeps a declared field whose wire type its kind does not accept with the unknown fields.
+func (c *stepCheck) unknownFields(m protoreflect.Message, path string) {
+	desc := m.Descriptor()
 	for unknown := m.GetUnknown(); len(unknown) > 0; {
 		number, wireType, tagSize := protowire.ConsumeTag(unknown)
 		if tagSize < 0 {
@@ -71,12 +91,32 @@ func (c *stepCheck) message(m protoreflect.Message, path string) {
 			return
 		}
 		unknown = unknown[tagSize+valueSize:]
-		c.unknownField(m.Descriptor(), joinPath(path, strconv.Itoa(int(number))), wireTypeName(wireType))
+		if field := desc.Fields().ByNumber(number); field != nil && !acceptsWireType(field, wireType) {
+			c.finding(KindTypeMismatch, desc, joinPath(path, fieldName(field)), describeField(field), wireTypeName(wireType))
+			continue
+		}
+		c.finding(KindUnknownField, desc, joinPath(path, strconv.Itoa(int(number))), "", wireTypeName(wireType))
 	}
-	m.Range(func(field protoreflect.FieldDescriptor, value protoreflect.Value) bool {
-		c.field(field, value, joinPath(path, fieldName(field)))
-		return true
-	})
+}
+
+func (c *stepCheck) anyPayload(m protoreflect.Message, path string) {
+	fields := m.Descriptor().Fields()
+	typeURL := m.Get(fields.ByName(anyTypeURLField)).String()
+	value := m.Get(fields.ByName(anyValueField)).Bytes()
+	if typeURL == "" && len(value) == 0 {
+		return
+	}
+	payloadType, err := protoregistry.GlobalTypes.FindMessageByURL(typeURL)
+	if err != nil {
+		c.finding(KindUnknownField, m.Descriptor(), path, fmt.Sprintf("type_url %q is not registered", typeURL), "")
+		return
+	}
+	payload := payloadType.New()
+	if err := proto.Unmarshal(value, payload.Interface()); err != nil {
+		c.finding(KindUndecodable, payload.Descriptor(), path, err.Error(), "")
+		return
+	}
+	c.message(payload, path)
 }
 
 func (c *stepCheck) field(field protoreflect.FieldDescriptor, value protoreflect.Value, path string) {
@@ -101,23 +141,46 @@ func (c *stepCheck) field(field protoreflect.FieldDescriptor, value protoreflect
 	}
 }
 
-func (c *stepCheck) unknownField(desc protoreflect.MessageDescriptor, keyPath, wireType string) {
+func (c *stepCheck) finding(kind Kind, desc protoreflect.MessageDescriptor, keyPath, detail, observed string) {
 	key := findingKey{
-		kind:       KindUnknownField,
+		kind:       kind,
 		appVersion: c.appVersion,
 		revision:   c.revision,
 		message:    string(desc.FullName()),
 		keyPath:    keyPath,
+		detail:     detail,
 	}
 	if c.reported[key] {
-		c.analysis.findings.observe(key, wireType)
+		c.analysis.findings.observe(key, observed)
 		return
 	}
 	if c.reported == nil {
 		c.reported = map[findingKey]bool{}
 	}
 	c.reported[key] = true
-	c.analysis.findings.add(key, c.at, wireType)
+	c.analysis.findings.add(key, c.at, observed)
+}
+
+func acceptsWireType(field protoreflect.FieldDescriptor, wireType protowire.Type) bool {
+	var want protowire.Type
+	switch field.Kind() {
+	case protoreflect.BoolKind, protoreflect.EnumKind,
+		protoreflect.Int32Kind, protoreflect.Sint32Kind, protoreflect.Uint32Kind,
+		protoreflect.Int64Kind, protoreflect.Sint64Kind, protoreflect.Uint64Kind:
+		want = protowire.VarintType
+	case protoreflect.Fixed32Kind, protoreflect.Sfixed32Kind, protoreflect.FloatKind:
+		want = protowire.Fixed32Type
+	case protoreflect.Fixed64Kind, protoreflect.Sfixed64Kind, protoreflect.DoubleKind:
+		want = protowire.Fixed64Type
+	case protoreflect.GroupKind:
+		want = protowire.StartGroupType
+	case protoreflect.StringKind, protoreflect.BytesKind, protoreflect.MessageKind:
+		want = protowire.BytesType
+	default:
+		return false
+	}
+	packed := field.IsList() && want != protowire.BytesType && want != protowire.StartGroupType && wireType == protowire.BytesType
+	return wireType == want || packed
 }
 
 func fieldName(field protoreflect.FieldDescriptor) string {

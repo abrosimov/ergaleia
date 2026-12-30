@@ -1,5 +1,6 @@
 // Package harness defines how a session log of an agent harness is read: which files are its logs, the records
-// they hold and the application version of each record.
+// they hold and the application version of each record. Packages harness/claude, harness/codex and harness/agy
+// build one [Harness] each; code outside this module may build its own and pass it to schema/infer.Run.
 package harness
 
 import (
@@ -21,16 +22,22 @@ type Record struct {
 }
 
 // Harness reads the session logs of one vendor.
+//
+// The vendor Name returns must have an entry in the ergaleia-proto schema catalogue, and the package that builds
+// the Harness must link in, by a blank import, the catalogue's Go message packages for that vendor's revisions.
+// Without them every record is reported as a version whose catalogue revision is not built into the binary.
 type Harness interface {
 	// Name is the vendor as the schema catalogue names it.
 	Name() string
-	// Describe names the log files the harness reads, for usage text.
+	// Describe names the log files the harness reads and where it finds their application version, for usage text.
 	Describe() string
 	// IsLog reports whether a file of this name, met while searching a directory, is one of the vendor's logs.
 	IsLog(fileName string) bool
-	// ReadLog visits the records of the log at path in order, and stops at the first error visit returns.
+	// ReadLog visits the records of the log at path in order. It stops at the first error visit returns and
+	// returns it, and stops with an error wrapping ctx's error once ctx is done.
 	ReadLog(ctx context.Context, path string, visit func(Record) error) error
-	// VersionKey names where the application version of a record is read from.
+	// VersionKey names where the application version of a record is read from, for findings of a version not
+	// found. It may do the work of finding the version, so it is not for usage text.
 	VersionKey() string
 	// Versions returns the function that gives the application version of each record of the log at path,
 	// called with the records in the order ReadLog visits them; an empty version is one not found.

@@ -1,3 +1,10 @@
+// Package infer compares the session logs a harness reads with the vendor schema published in the ergaleia-proto
+// schema catalogue, and reports where they depart from it.
+//
+// Each record is matched to a schema revision through the catalogue entry for its application version, then
+// checked against the message of that revision it belongs to: a JSON record by its keys and value types, a binary
+// protobuf record by the fields its encoding carries, including those inside google.protobuf.Any payloads whose
+// type is registered. The report aggregates the findings; [Kind.Drift] says which of them are drift.
 package infer
 
 import (
@@ -21,13 +28,35 @@ const (
 
 var errNotJSON = errors.New("not valid JSON")
 
+// ErrVendorNotInCatalogue is wrapped by the error [Run] returns when the schema catalogue has no entry for the
+// vendor its harness names.
+var ErrVendorNotInCatalogue = errors.New("the schema catalogue has no entry")
+
+// Options selects the logs [Run] reads and what its report holds.
 type Options struct {
+	// Paths are the logs to read. A path to a file is read as a log whatever its name; a path to a directory is
+	// searched at any depth for the files the harness's IsLog accepts. A directory named through a symbolic link
+	// is searched at its target. Within a directory, a log that is a symbolic link is read through it, and skipped
+	// when its target does not exist. A file reached more than once, by name or through a directory, is read once,
+	// under the first name it was reached by. A path that does not exist is an error.
 	Paths []string
+	// Draft adds to the report draft proto for the unknown record types and new keys of JSON records; binary
+	// records add nothing to it.
 	Draft bool
 	// AssumeHarnessVersion, when set, is the version of every record, whatever the record or its harness says.
 	AssumeHarnessVersion string
 }
 
+// Run reads the logs opts.Paths names with h and reports where their records depart from the schema.
+//
+// The vendor h.Name() names must have an entry in the ergaleia-proto schema catalogue, or Run returns an error
+// wrapping [ErrVendorNotInCatalogue] before reading any log. The proto messages of that vendor's catalogue
+// revisions must be linked into the binary, which h's package does by importing their Go packages; a record
+// whose revision is not linked in is reported as a [KindUnresolvedVersion] whose detail says the revision is not
+// built into this binary.
+//
+// A record that does not match the schema is a finding, never an error. Run returns an error, and no report, when
+// the catalogue cannot be loaded, a path cannot be read or searched, h.ReadLog fails, or ctx is done while logs remain to be read.
 func Run(ctx context.Context, h harness.Harness, opts Options) (*Report, error) {
 	catalogue, err := schemacataloguev1.Load()
 	if err != nil {

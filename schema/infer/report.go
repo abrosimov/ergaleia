@@ -11,18 +11,32 @@ import (
 	"text/tabwriter"
 )
 
+// Kind is the kind of a [Finding], as its JSON names it.
 type Kind string
 
 const (
-	KindInvalidJSON         Kind = "invalid_json"
-	KindUndecodable         Kind = "undecodable"
-	KindUnresolvedVersion   Kind = "unresolved_version"
-	KindUnknownRecordType   Kind = "unknown_record_type"
-	KindNewKey              Kind = "new_key"
-	KindUnknownField        Kind = "unknown_field"
-	KindTypeMismatch        Kind = "type_mismatch"
+	// KindInvalidJSON is a JSON log line that is not JSON, not a JSON object, or nested too deep to read.
+	KindInvalidJSON Kind = "invalid_json"
+	// KindUndecodable is a record the harness could not hand over, a binary record that does not decode as its
+	// step message, or a google.protobuf.Any payload that does not decode as its registered type.
+	KindUndecodable Kind = "undecodable"
+	// KindUnresolvedVersion is a record whose version is missing or unparseable, or resolves to no catalogue
+	// revision built into the binary; the detail says which.
+	KindUnresolvedVersion Kind = "unresolved_version"
+	// KindUnknownRecordType is a JSON record that no message of its revision matches by its discriminators.
+	KindUnknownRecordType Kind = "unknown_record_type"
+	// KindNewKey is a JSON object key that no field of its message has as its JSON name.
+	KindNewKey Kind = "new_key"
+	// KindUnknownField is a field number of a binary record that its message does not declare, or a
+	// google.protobuf.Any whose type URL is not registered in the binary.
+	KindUnknownField Kind = "unknown_field"
+	// KindTypeMismatch is a JSON value its field would not decode from as proto-JSON, or a declared field of a
+	// binary record encoded with a wire type its type does not accept.
+	KindTypeMismatch Kind = "type_mismatch"
+	// KindRecordTypeNeverSeen is a record message of a revision that no record read matched.
 	KindRecordTypeNeverSeen Kind = "record_type_never_seen"
-	KindFieldNeverSeen      Kind = "field_never_seen"
+	// KindFieldNeverSeen is a field of a record message that no record of that type carried.
+	KindFieldNeverSeen Kind = "field_never_seen"
 )
 
 const (
@@ -42,6 +56,9 @@ var kindOrder = []Kind{
 	KindFieldNeverSeen,
 }
 
+// Drift reports whether a finding of kind k means the logs depart from the schema. Every kind is drift except
+// [KindRecordTypeNeverSeen] and [KindFieldNeverSeen], which say only that the logs read leave part of the schema
+// unexercised.
 func (k Kind) Drift() bool {
 	return k != KindFieldNeverSeen && k != KindRecordTypeNeverSeen
 }
@@ -57,11 +74,15 @@ func compareDriftFirst(a, b Kind) int {
 	}
 }
 
+// Location is a record of a log.
 type Location struct {
+	// File is the log as it was reached: a path of [Options.Paths], or a path under a directory of it.
 	File string `json:"file"`
-	Line int    `json:"line"`
+	// Line is the record's position in its log, as [harness.Record.Line] gives it.
+	Line int `json:"line"`
 }
 
+// String returns "file:line", or "-" for a nil Location.
 func (l *Location) String() string {
 	if l == nil {
 		return emptyCell
@@ -69,33 +90,61 @@ func (l *Location) String() string {
 	return l.File + ":" + strconv.Itoa(l.Line)
 }
 
+// Finding aggregates the records that share a kind, application version, revision, record type, message, key path
+// and detail, and for a record that could not be decoded at all, a file. A field that does not apply to the kind
+// is empty.
 type Finding struct {
-	Kind       Kind      `json:"kind"`
-	Drift      bool      `json:"drift"`
-	Vendor     string    `json:"vendor"`
-	AppVersion string    `json:"app_version,omitempty"`
-	Revision   string    `json:"revision,omitempty"`
-	RecordType string    `json:"record_type,omitempty"`
-	Message    string    `json:"message,omitempty"`
-	KeyPath    string    `json:"key_path,omitempty"`
-	Detail     string    `json:"detail,omitempty"`
-	Observed   []string  `json:"observed,omitempty"`
-	Count      int       `json:"count"`
-	First      *Location `json:"first,omitempty"`
+	// Kind says what departs from the schema, or what part of it the logs leave unexercised.
+	Kind Kind `json:"kind"`
+	// Drift is Kind.Drift().
+	Drift bool `json:"drift"`
+	// Vendor is the harness's Name.
+	Vendor string `json:"vendor"`
+	// AppVersion is the application version of the records.
+	AppVersion string `json:"app_version,omitempty"`
+	// Revision is the catalogue's schema revision for AppVersion.
+	Revision string `json:"revision,omitempty"`
+	// RecordType names a JSON record type by the values at its discriminator keys, e.g. "type=event_msg".
+	RecordType string `json:"record_type,omitempty"`
+	// Message is the proto message the key path lies in: its name for a JSON record, its full name for a binary one.
+	Message string `json:"message,omitempty"`
+	// KeyPath joins the keys or field names from the record to the finding with ".", "[]" marking the elements of
+	// a list and "{}" the values of a map; an unknown field ends in its number. For [KindUnresolvedVersion] it
+	// names where the version was looked for.
+	KeyPath string `json:"key_path,omitempty"`
+	// Detail is the reason for a [KindInvalidJSON], [KindUndecodable] or [KindUnresolvedVersion], the declared
+	// type for a [KindTypeMismatch], or the type URL of a google.protobuf.Any that is not registered.
+	Detail string `json:"detail,omitempty"`
+	// Observed lists, sorted, what the records held at the key path: JSON types for a JSON record, wire types for
+	// a binary one.
+	Observed []string `json:"observed,omitempty"`
+	// Count is the number of records with the finding; for [KindFieldNeverSeen], the number of records of its type,
+	// and 0 for [KindRecordTypeNeverSeen].
+	Count int `json:"count"`
+	// First is the first record with the finding, and nil for the kinds that are not drift.
+	First *Location `json:"first,omitempty"`
 }
 
+// Report is the result of [Run].
 type Report struct {
-	Vendor   string    `json:"vendor"`
-	Files    int       `json:"files"`
-	Records  int       `json:"records"`
+	// Vendor is the harness's Name.
+	Vendor string `json:"vendor"`
+	// Files is the number of logs read.
+	Files int `json:"files"`
+	// Records is the number of records read.
+	Records int `json:"records"`
+	// Findings are sorted with drift first, then by application version, revision, record type and key path.
 	Findings []Finding `json:"findings"`
-	Draft    string    `json:"draft,omitempty"`
+	// Draft is the draft proto [Options.Draft] asks for, empty when there is none.
+	Draft string `json:"draft,omitempty"`
 }
 
+// Drift reports whether any finding is drift.
 func (r *Report) Drift() bool {
 	return slices.ContainsFunc(r.Findings, func(f Finding) bool { return f.Drift })
 }
 
+// WriteJSON writes the report to w as indented JSON and a newline.
 func (r *Report) WriteJSON(w io.Writer) error {
 	data, err := json.MarshalIndent(r, "", "  ")
 	if err != nil {
@@ -107,6 +156,7 @@ func (r *Report) WriteJSON(w io.Writer) error {
 	return nil
 }
 
+// WriteText writes the report to w for a reader: a summary line, a table of the findings, and the draft.
 func (r *Report) WriteText(w io.Writer) error {
 	drift := 0
 	for _, f := range r.Findings {

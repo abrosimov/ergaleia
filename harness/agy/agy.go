@@ -53,6 +53,10 @@ type conversations struct {
 // of the catalogue entry that carries the SHA-256 of the agy executable found on PATH, if any. It opens them
 // read-only; a conversation with a write-ahead log is read from a copy in a temporary directory, which is removed
 // afterwards.
+//
+// A conversation that agy writes while it is read may read inconsistently or fail: a database without a
+// write-ahead log is opened as immutable, without locks, and a database with one is copied with its log, not
+// atomically.
 func New() harness.Harness {
 	return &conversations{}
 }
@@ -62,7 +66,8 @@ func (c *conversations) Name() string {
 }
 
 func (c *conversations) Describe() string {
-	return "<cascade_id>.db conversations of Antigravity (agy)"
+	return "<cascade_id>.db conversations of Antigravity (agy); version from the catalogue entry carrying the " +
+		"SHA-256 of the agy executable on PATH"
 }
 
 func (c *conversations) IsLog(fileName string) bool {

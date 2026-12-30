@@ -36,7 +36,7 @@ released in github.com/abrosimov/ergaleia-proto. Each path is a log file, or a
 directory searched for the vendor's logs. Logs are only read. Flags come before
 the vendor.
 
-Vendors and the logs they read:
+Vendors, the logs they read and where they find each record's version:
 %s
 Exit status: 0 no drift, 1 drift found, 2 usage or I/O error.
 
@@ -82,9 +82,8 @@ func runInfer(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	asJSON := flags.Bool("json", false, "print the report as JSON")
 	draft := flags.Bool("draft", false, "also print draft proto for unknown record types and new keys of JSON logs")
 	assumedVersion := flags.String("assume-harness-version", "",
-		"resolve every record as written by this harness `version` (default: the version the harness finds: "+
-			"version in claude, payload.cli_version in codex, the catalogue entry carrying the SHA-256 of the "+
-			"agy executable on PATH in antigravity)")
+		"resolve every record as written by this harness `version` (default: the version each vendor finds, "+
+			"as listed above)")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return exitOK

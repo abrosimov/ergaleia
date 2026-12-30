@@ -97,7 +97,10 @@ through a directory or by name, is read once. Flags come before the vendor.
 An Antigravity conversation is a SQLite database, opened read-only; each row of its `steps` table
 is one record, numbered by its `idx` plus one. A conversation with a write-ahead log
 (`<cascade_id>.db-wal`) is read from a copy of the database and its log in a temporary directory,
-removed afterwards, because applying the log needs write access.
+removed afterwards, because applying the log needs write access. A conversation that `agy` is
+writing while it is read may read inconsistently or fail: a database without a write-ahead log is
+opened as immutable, without locks, and a database with one is copied together with its log, not
+atomically.
 
 Each record is matched to a schema revision through the schema catalogue: the vendor's entry with
 the greatest application version not above the record's, provided that entry reads later
@@ -111,7 +114,10 @@ An Antigravity conversation records no version. Every record takes the version o
 entry that carries the SHA-256 of the `agy` executable found on `PATH`; when none does, every
 record is an `unresolved version`, and its key path says what was hashed and why it matched
 nothing. A Homebrew install puts a wrapper script on `PATH`, whose hash matches no entry, so
-assume the version there. Each step decodes as the entry's step message.
+assume the version there. Each step decodes as the entry's step message. A
+`google.protobuf.Any` inside a step is looked into: its `type_url` is resolved among the message
+types built into the binary, and its payload is checked as that type, the key path continuing
+from the `Any` field to the payload's own fields.
 
 `--assume-harness-version` names the version that wrote the logs, for every vendor: each record
 is resolved as that version, whatever version the record carries and however its vendor would
@@ -120,12 +126,12 @@ find one. An `unresolved version` then has the key path `the assumed harness ver
 | Finding | Meaning | Drift |
 |---|---|---|
 | `invalid json` | A line is not JSON, not a JSON object, or nested deeper than 10000 levels | yes |
-| `undecodable` | An Antigravity step that does not decode as the step message, or whose `step_format` says it is not one | yes |
+| `undecodable` | An Antigravity step that does not decode as the step message, or whose `step_format` says it is not one; or an `Any` payload that does not decode as its type, keyed by the path of the `Any` | yes |
 | `unresolved version` | The record has no version, or the catalogue has no revision for it | yes |
 | `unknown record type` | No message's discriminators match; named by the values at the discriminator keys, e.g. `type=event_msg,payload.type=foo`, or `(none)` without a type | yes |
 | `new key` | An object key that no field has as its JSON name; `google.protobuf.Struct`, `ListValue` and `Value` fields are not looked into | yes |
-| `unknown field` | A field number in an Antigravity step that its message does not declare, at any depth; the key path ends in the number, the message column names the message it appeared in, and the observed column its wire types | yes |
-| `type mismatch` | A JSON value the field would not decode from as proto-JSON, such as a boolean for a number or an integer out of the field's range; a null field value is always accepted | yes |
+| `unknown field` | A field number in an Antigravity step that its message does not declare, at any depth; the key path ends in the number, the message column names the message it appeared in, and the observed column its wire types. Also an `Any` whose `type_url` names no type built into the binary: the key path is that of the `Any`, the message is `google.protobuf.Any`, and the detail names the type URL | yes |
+| `type mismatch` | A JSON value the field would not decode from as proto-JSON, such as a boolean for a number or an integer out of the field's range; a null field value is always accepted. In an Antigravity step, a declared field encoded with a wire type its type does not take, such as a varint for a message, at any depth: the key path ends in the field's name, the detail is its declared type, and the observed column the wire types | yes |
 | `record type never seen` | A message no record matched | no |
 | `field never seen` | A field no record of its type carried | no |
 
@@ -133,8 +139,8 @@ Findings are aggregated, not listed per line: each row counts the records with t
 for one application version, revision, record type and key path, and names the first `file:line`
 where it occurred. Key paths join object keys, or the proto field names of an Antigravity step,
 with `.`, with `[]` for the elements of a list and `{}` for the values of a map. The report holds
-key paths, JSON types, wire types and discriminator values, never other record content. `--json`
-prints the same report as JSON.
+key paths, JSON types, wire types, declared types, discriminator values and the type URLs of
+unregistered `Any` payloads, never other record content. `--json` prints the same report as JSON.
 
 `--draft` adds, after the report, a draft message for each unknown record type, with its `record`
 option and fields inferred from the records (`string`, `bool`, `int64`, `double`, nested messages
@@ -147,6 +153,10 @@ are built from JSON logs only: for Antigravity, `--draft` adds nothing.
 
 The harnesses are a public API: `github.com/abrosimov/ergaleia/harness` defines the `Harness`
 interface and its `Record`, `harness/claude`, `harness/codex` and `harness/agy` build one each, and
-`schema/infer.Run` takes any `Harness`, so code outside the CLI can add its own.
+`schema/infer.Run` takes any `Harness`, so code outside the CLI can add its own. The vendor a
+harness names must have an entry in the schema catalogue, or `Run` returns an error wrapping
+`infer.ErrVendorNotInCatalogue`, and the harness's package must blank-import the catalogue's Go
+message packages for that vendor, or every record is an `unresolved version` whose revision is
+not built into the binary.
 
 Exit status is 0 without drift, 1 when there is drift, and 2 on a usage or I/O error.

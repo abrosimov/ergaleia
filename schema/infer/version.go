@@ -149,7 +149,7 @@ func newResolver(catalogue *schemacataloguev1.Catalogue, vendor string) (*resolv
 		})
 	}
 	if len(r.entries) == 0 {
-		return nil, fmt.Errorf("the schema catalogue has no entry for vendor %s", vendor)
+		return nil, fmt.Errorf("%w for vendor %s", ErrVendorNotInCatalogue, vendor)
 	}
 	slices.SortFunc(r.entries, func(a, b catalogueEntry) int { return a.version.compare(b.version) })
 	return r, nil

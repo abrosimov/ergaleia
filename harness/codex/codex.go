@@ -22,7 +22,7 @@ func init() {
 func New() harness.Harness {
 	return jsonl.New(jsonl.Config{
 		Name:        "codex",
-		Description: "rollout-*.jsonl of Codex",
+		Description: "rollout-*.jsonl of Codex; version from payload.cli_version",
 		LogFile:     logFile,
 		VersionPath: []string{"payload", "cli_version"},
 	})

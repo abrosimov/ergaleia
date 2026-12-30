@@ -22,7 +22,7 @@ func init() {
 func New() harness.Harness {
 	return jsonl.New(jsonl.Config{
 		Name:        "claude",
-		Description: "<session>.jsonl and agent-*.jsonl of Claude Code",
+		Description: "<session>.jsonl and agent-*.jsonl of Claude Code; version from the version key",
 		LogFile:     logFile,
 		VersionPath: []string{"version"},
 	})

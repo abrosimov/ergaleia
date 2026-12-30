@@ -20,10 +20,15 @@ const (
 	colourEnum       = fixturePackage + ".Colour"
 	swatchMessage    = fixturePackage + ".Swatch"
 	frameMessage     = fixturePackage + ".Frame"
+	pocketMessage    = fixturePackage + ".Pocket"
 	attachmentsField = protowire.Number(155)
 	colourField      = protowire.Number(1)
 	shadesField      = protowire.Number(2)
 	byNameField      = protowire.Number(3)
+	pocketsField     = protowire.Number(4)
+	notesField       = protowire.Number(5)
+	nestedField      = protowire.Number(6)
+	innerField       = protowire.Number(7)
 	declaredColour   = 1
 	undeclaredColour = 9
 )
@@ -61,14 +66,38 @@ func registerFixtureTypes() {
 			fixtureField("value", 2, optional, enumKind, colour),
 		},
 	}
+	pocketsEntry := &descriptorpb.DescriptorProto{
+		Name:    proto.String("PocketsEntry"),
+		Options: &descriptorpb.MessageOptions{MapEntry: proto.Bool(true)},
+		Field: []*descriptorpb.FieldDescriptorProto{
+			fixtureField("key", 1, optional, stringKind, ""),
+			fixtureField("value", 2, optional, messageKind, "."+pocketMessage),
+		},
+	}
+	notesEntry := &descriptorpb.DescriptorProto{
+		Name:    proto.String("NotesEntry"),
+		Options: &descriptorpb.MessageOptions{MapEntry: proto.Bool(true)},
+		Field: []*descriptorpb.FieldDescriptorProto{
+			fixtureField("key", 1, optional, stringKind, ""),
+			fixtureField("value", 2, optional, messageKind, ".google.protobuf.Any"),
+		},
+	}
 	swatch := &descriptorpb.DescriptorProto{
 		Name: proto.String("Swatch"),
 		Field: []*descriptorpb.FieldDescriptorProto{
 			fixtureField("colour", int32(colourField), optional, enumKind, colour),
 			fixtureField("shades", int32(shadesField), repeated, enumKind, colour),
 			fixtureField("by_name", int32(byNameField), repeated, messageKind, "."+swatchMessage+".ByNameEntry"),
+			fixtureField("pockets", int32(pocketsField), repeated, messageKind, "."+swatchMessage+".PocketsEntry"),
+			fixtureField("notes", int32(notesField), repeated, messageKind, "."+swatchMessage+".NotesEntry"),
+			fixtureField("nested", int32(nestedField), repeated, messageKind, "."+swatchMessage),
+			fixtureField("inner", int32(innerField), optional, messageKind, "."+swatchMessage),
 		},
-		NestedType: []*descriptorpb.DescriptorProto{byNameEntry},
+		NestedType: []*descriptorpb.DescriptorProto{byNameEntry, pocketsEntry, notesEntry},
+	}
+	pocket := &descriptorpb.DescriptorProto{
+		Name:  proto.String("Pocket"),
+		Field: []*descriptorpb.FieldDescriptorProto{fixtureField("colour", 1, optional, enumKind, colour)},
 	}
 	frame := &descriptorpb.DescriptorProto{
 		Name:  proto.String("Frame"),
@@ -86,7 +115,7 @@ func registerFixtureTypes() {
 				{Name: proto.String("COLOUR_RED"), Number: proto.Int32(declaredColour)},
 			},
 		}},
-		MessageType: []*descriptorpb.DescriptorProto{swatch, frame},
+		MessageType: []*descriptorpb.DescriptorProto{swatch, frame, pocket},
 	}, protoregistry.GlobalFiles)
 	if err != nil {
 		panic(err)
@@ -143,6 +172,18 @@ func packedVarints(numbers ...uint64) []byte {
 
 func byNameEntry(key string, value uint64) []byte {
 	return bytesField(byNameField, joined(bytesField(1, []byte(key)), varintField(2, value)))
+}
+
+func entryOf(field protowire.Number, parts ...[]byte) []byte {
+	return bytesField(field, joined(parts...))
+}
+
+func pocketEntry(key string, pocket []byte) []byte {
+	return entryOf(pocketsField, bytesField(1, []byte(key)), bytesField(2, pocket))
+}
+
+func noteEntry(key string, note []byte) []byte {
+	return entryOf(notesField, bytesField(1, []byte(key)), bytesField(2, note))
 }
 
 type StepTestSuite struct {
@@ -252,4 +293,173 @@ func (s *StepTestSuite) TestTheSameMapFieldUndeclaredInTwoStepsCountsBothAndObse
 	s.Require().Equal(2, row.Count)
 	s.Require().Equal([]string{"10", "9"}, row.Observed)
 	s.Require().Equal(&infer.Location{File: path, Line: 2}, row.First)
+}
+
+func (s *StepTestSuite) requireOnlyFinding(report *infer.Report, kind infer.Kind, message, keyPath, detail string,
+	observed []string,
+) infer.Finding {
+	s.Require().Len(report.Findings, 1, "findings: %+v", report.Findings)
+	row := s.one(report, kind)
+	s.Require().Equal(message, row.Message)
+	s.Require().Equal(keyPath, row.KeyPath)
+	s.Require().Equal(detail, row.Detail)
+	s.Require().Equal(observed, row.Observed)
+	s.Require().Equal(1, row.Count)
+	s.Require().True(row.Drift)
+	return row
+}
+
+func (s *StepTestSuite) TestAMapEntryKeyOfTheWrongWireTypeIsATypeMismatchAtTheMap() {
+	entry := entryOf(byNameField, varintField(1, 5), varintField(2, declaredColour))
+
+	report, path := s.runSteps(swatchStep(entry))
+
+	row := s.requireOnlyFinding(report, infer.KindTypeMismatch, swatchMessage, "attachments[].by_name{}", "string", []string{"varint"})
+	s.Require().Equal(&infer.Location{File: path, Line: 1}, row.First)
+}
+
+func (s *StepTestSuite) TestAMapEntryValueOfTheWrongWireTypeIsATypeMismatchAtTheMap() {
+	entry := entryOf(byNameField, bytesField(1, []byte("a")), bytesField(2, []byte("red")))
+
+	report, _ := s.runSteps(swatchStep(entry))
+
+	s.requireOnlyFinding(report, infer.KindTypeMismatch, swatchMessage, "attachments[].by_name{}", "Colour", []string{"bytes"})
+}
+
+func (s *StepTestSuite) TestAMapEntryFieldBesideTheKeyAndValueIsAnUnknownFieldUnderTheMap() {
+	entry := entryOf(byNameField, bytesField(1, []byte("a")), varintField(2, declaredColour), varintField(3, 7))
+
+	report, _ := s.runSteps(swatchStep(entry))
+
+	s.requireOnlyFinding(report, infer.KindUnknownField, swatchMessage, "attachments[].by_name{}.3", "", []string{"varint"})
+}
+
+func (s *StepTestSuite) TestAMessageValuedMapIsCheckedInsideItsValues() {
+	cases := []struct {
+		name     string
+		swatch   []byte
+		kind     infer.Kind
+		message  string
+		keyPath  string
+		detail   string
+		observed []string
+	}{
+		{
+			name:     "an undeclared field in one of several values",
+			swatch:   joined(pocketEntry("a", varintField(1, declaredColour)), pocketEntry("b", varintField(999, 1))),
+			kind:     infer.KindUnknownField,
+			message:  pocketMessage,
+			keyPath:  "attachments[].pockets{}.999",
+			observed: []string{"varint"},
+		},
+		{
+			name:     "an Any value whose payload has an undeclared enum number",
+			swatch:   noteEntry("a", anyValue(typeURL(swatchMessage), varintField(colourField, undeclaredColour))),
+			kind:     infer.KindUnknownEnumValue,
+			message:  swatchMessage,
+			keyPath:  "attachments[].notes{}.colour",
+			detail:   colourEnum,
+			observed: []string{"9"},
+		},
+	}
+	for _, tc := range cases {
+		s.Run(tc.name, func() {
+			report, _ := s.runSteps(swatchStep(tc.swatch))
+
+			s.requireOnlyFinding(report, tc.kind, tc.message, tc.keyPath, tc.detail, tc.observed)
+		})
+	}
+}
+
+func (s *StepTestSuite) TestAMapBelowOtherMessageFieldsIsCheckedInEveryOccurrence() {
+	cases := []struct {
+		name     string
+		swatch   []byte
+		kind     infer.Kind
+		keyPath  string
+		detail   string
+		observed []string
+	}{
+		{
+			name:     "an element of a repeated field before a clean one",
+			swatch:   joined(bytesField(nestedField, byNameEntry("a", undeclaredColour)), bytesField(nestedField, byNameEntry("b", declaredColour))),
+			kind:     infer.KindUnknownEnumValue,
+			keyPath:  "attachments[].nested[].by_name{}",
+			detail:   colourEnum,
+			observed: []string{"9"},
+		},
+		{
+			name:     "an element of a repeated field after a clean one",
+			swatch:   joined(bytesField(nestedField, byNameEntry("a", declaredColour)), bytesField(nestedField, byNameEntry("b", undeclaredColour))),
+			kind:     infer.KindUnknownEnumValue,
+			keyPath:  "attachments[].nested[].by_name{}",
+			detail:   colourEnum,
+			observed: []string{"9"},
+		},
+		{
+			name:     "two elements of a repeated field",
+			swatch:   joined(bytesField(nestedField, byNameEntry("a", undeclaredColour)), bytesField(nestedField, byNameEntry("b", 10))),
+			kind:     infer.KindUnknownEnumValue,
+			keyPath:  "attachments[].nested[].by_name{}",
+			detail:   colourEnum,
+			observed: []string{"10", "9"},
+		},
+		{
+			name:     "two occurrences of a singular field",
+			swatch:   joined(bytesField(innerField, byNameEntry("a", undeclaredColour)), bytesField(innerField, byNameEntry("b", 10))),
+			kind:     infer.KindUnknownEnumValue,
+			keyPath:  "attachments[].inner.by_name{}",
+			detail:   colourEnum,
+			observed: []string{"10", "9"},
+		},
+		{
+			name:     "a second occurrence of a singular field after a clean one",
+			swatch:   joined(bytesField(innerField, byNameEntry("a", declaredColour)), bytesField(innerField, byNameEntry("b", undeclaredColour))),
+			kind:     infer.KindUnknownEnumValue,
+			keyPath:  "attachments[].inner.by_name{}",
+			detail:   colourEnum,
+			observed: []string{"9"},
+		},
+	}
+	for _, tc := range cases {
+		s.Run(tc.name, func() {
+			report, _ := s.runSteps(swatchStep(tc.swatch))
+
+			s.requireOnlyFinding(report, tc.kind, swatchMessage, tc.keyPath, tc.detail, tc.observed)
+		})
+	}
+}
+
+func (s *StepTestSuite) TestTheSameMapKeyWithTwoUndeclaredValuesInOneStepObservesBoth() {
+	report, _ := s.runSteps(swatchStep(joined(byNameEntry("a", undeclaredColour), byNameEntry("a", 10))))
+
+	s.requireOnlyFinding(report, infer.KindUnknownEnumValue, swatchMessage, "attachments[].by_name{}", colourEnum, []string{"10", "9"})
+}
+
+func (s *StepTestSuite) TestCleanMessageValuedMapEntriesAreNotDrift() {
+	swatch := joined(
+		pocketEntry("a", varintField(1, declaredColour)),
+		pocketEntry("b", nil),
+		entryOf(pocketsField, bytesField(1, []byte("c"))),
+		noteEntry("d", anyValue(typeURL(swatchMessage), varintField(colourField, declaredColour))),
+		noteEntry("e", nil),
+	)
+
+	report, _ := s.runSteps(swatchStep(swatch))
+
+	s.Require().Equal(1, report.Records)
+	s.Require().Empty(report.Findings)
+}
+
+func (s *StepTestSuite) TestAMessageValuedMapValueThatDoesNotDecodeIsUndecodableAtTheMap() {
+	truncated := protowire.AppendTag(nil, colourField, protowire.VarintType)
+
+	report, path := s.runSteps(swatchStep(pocketEntry("a", truncated)))
+
+	s.Require().Len(report.Findings, 1, "findings: %+v", report.Findings)
+	row := s.one(report, infer.KindUndecodable)
+	type where struct{ Message, KeyPath string }
+	s.Require().Equal(where{pocketMessage, "attachments[].pockets{}"}, where{row.Message, row.KeyPath})
+	s.Require().NotEmpty(row.Detail)
+	s.Require().Equal(&infer.Location{File: path, Line: 1}, row.First)
 }

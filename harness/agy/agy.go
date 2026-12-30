@@ -152,6 +152,9 @@ func (c *conversations) ReadLog(ctx context.Context, path string, visit func(har
 			return fmt.Errorf("reading a step of %s: %w", path, err)
 		}
 		record := harness.Record{Line: int(idx) + 1}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return fmt.Errorf("stopped reading %s at line %d: %w", path, record.Line, ctxErr)
+		}
 		switch {
 		case format != stepMessageFormat:
 			record.Err = fmt.Errorf("step_format %d is not a step message", format)

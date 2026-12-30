@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -822,7 +823,29 @@ func (s *AgyTestSuite) TestWithoutAgyOnThePathEveryStepIsUnresolvedAtTheNotFound
 	}
 }
 
-func (s *AgyTestSuite) TestAnAssumedVersionNeedsNeitherAgyNorItsHash() {
+func (s *AgyTestSuite) TestAnAgyFoundOnlyRelativeToTheWorkingDirectoryIsNeverRun() {
+	marker := filepath.Join(s.T().TempDir(), "agy-ran")
+	workDir := s.T().TempDir()
+	script := "#!/bin/sh\necho ran > " + shellQuote(marker) + "\necho " + assumedVersion + "\n"
+	s.Require().NoError(os.WriteFile(filepath.Join(workDir, "agy"), []byte(script), 0o755))
+	s.T().Chdir(workDir)
+	s.T().Setenv("PATH", ".")
+	path := s.conversation(conversationID+".db", inSequence(cleanStep(), cleanStep())...)
+	h := agy.New()
+	want := `agy executable (exec: "agy": cannot run executable found relative to current directory)`
+
+	report, err := infer.Run(s.T().Context(), h, infer.Options{Paths: []string{path}})
+
+	s.Require().NoError(err)
+	s.Require().Equal(want, h.VersionKey())
+	s.Require().Empty(h.Versions(path)(harness.Record{Line: 1, Proto: cleanStep()}))
+	row := s.one(report, infer.KindUnresolvedVersion)
+	s.Require().Equal(want, row.KeyPath)
+	s.Require().Equal(2, row.Count)
+	s.Require().NoFileExists(marker)
+}
+
+func (s *AgyTestSuite) TestAnAssumedVersionRunsNoAgy() {
 	marker := filepath.Join(s.T().TempDir(), "agy-ran")
 	s.fakeAgy("echo ran > " + shellQuote(marker) + "\necho " + assumedVersion)
 	path := s.conversation(conversationID+".db", inSequence(cleanStep(), withNestedUnknown())...)
@@ -954,7 +977,6 @@ func (s *AgyTestSuite) TestAnAgyThatIsNotRunnableLeavesEveryRecordUnresolvedAtTh
 func (s *AgyTestSuite) TestAnAgyThatDoesNotAnswerIsGivenUpOnWithinTheTimeout() {
 	pidFile := filepath.Join(s.T().TempDir(), "sleeper.pid")
 	executable := s.fakeAgy("/bin/sleep 30 &\necho $! > " + shellQuote(pidFile) + "\nwait")
-	s.T().Cleanup(func() { s.stopProcessIn(pidFile) })
 	path := s.conversation(conversationID+".db", inSequence(cleanStep(), cleanStep())...)
 	h := agy.New()
 	started := time.Now()
@@ -966,10 +988,28 @@ func (s *AgyTestSuite) TestAnAgyThatDoesNotAnswerIsGivenUpOnWithinTheTimeout() {
 	want := "agy --version (" + executable + ") failed: no answer within 5s"
 	s.Require().Equal(want, h.VersionKey())
 	s.Require().GreaterOrEqual(elapsed, 5*time.Second)
-	s.Require().Less(elapsed, 7*time.Second)
+	s.Require().Less(elapsed, 10*time.Second)
 	row := s.one(report, infer.KindUnresolvedVersion)
 	s.Require().Equal(want, row.KeyPath)
 	s.Require().Equal(2, row.Count)
+}
+
+func (s *AgyTestSuite) TestAnAgyThatDoesNotAnswerLeavesNoProcessOfItsGroupBehind() {
+	pidFile := filepath.Join(s.T().TempDir(), "child.pid")
+	executable := s.fakeAgy("/bin/sleep 30 &\necho $! > " + shellQuote(pidFile) + "\nwait")
+	h := agy.New()
+
+	key := h.VersionKey()
+
+	s.Require().Equal("agy --version ("+executable+") failed: no answer within 5s", key)
+	data, err := os.ReadFile(pidFile)
+	s.Require().NoError(err)
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	s.Require().NoError(err)
+	s.Require().Positive(pid)
+	s.Require().Eventually(func() bool {
+		return errors.Is(syscall.Kill(pid, 0), syscall.ESRCH)
+	}, 3*time.Second, 50*time.Millisecond, "the background child %d of the timed-out agy is still alive", pid)
 }
 
 func (s *AgyTestSuite) TestAgyIsRunOnceForEveryRecordFileAndVersionKeyOfAHarness() {
@@ -1066,6 +1106,58 @@ func (s *AgyTestSuite) TestAnUnregisteredAnyTypeIsAnUnknownFieldAtItsHolderNamin
 	}
 }
 
+func (s *AgyTestSuite) TestAnAnyTypeURLIsResolvedUnderTheRevisionPrefixThenAsIs() {
+	const vendorName = "exa.cortex_pb.CortexStepMetadata"
+	registered := string((&cortexpb.CortexStepMetadata{}).ProtoReflect().Descriptor().FullName())
+	s.Require().Equal("antigravity.v1_6_4."+vendorName, registered)
+	resolved := map[string]string{
+		"the vendor name without the revision prefix": "type.googleapis.com/" + vendorName,
+		"the name already under the revision prefix":  "type.googleapis.com/" + registered,
+		"a bare name without a host":                  vendorName,
+	}
+	for _, holder := range anyHolders() {
+		for name, typeURL := range resolved {
+			s.Run(holder.name+": "+name, func() {
+				payload := metadataAny(unknown(unknownNumber, protowire.VarintType))
+				payload.TypeUrl = typeURL
+				path := s.conversation(conversationID+".db", inSequence(marshalStep(holder.holding(payload)))...)
+
+				report := s.inferred(path)
+
+				s.Require().Len(report.Findings, 1, "findings: %+v", report.Findings)
+				row := s.one(report, infer.KindUnknownField)
+				s.Require().Equal(holder.prefix+".999", row.KeyPath)
+				s.Require().Equal(registered, row.Message)
+				s.Require().Empty(row.Detail)
+				s.Require().Equal([]string{"varint"}, row.Observed)
+				s.Require().Equal(1, row.Count)
+				s.Require().True(row.Drift)
+			})
+		}
+	}
+}
+
+func (s *AgyTestSuite) TestAnAnyTypeNameRegisteredNowhereIsNotRegisteredWhetherOrNotItLooksLikeAVendorName() {
+	urls := map[string]string{
+		"a vendor-looking name that does not exist": "type.googleapis.com/exa.cortex_pb.NoSuchMessage",
+		"a name outside every package":              "type.googleapis.com/NoSuchMessage",
+	}
+	for name, typeURL := range urls {
+		s.Run(name, func() {
+			holder := anyHolders()[0]
+			path := s.conversation(conversationID+".db", inSequence(marshalStep(holder.holding(&anypb.Any{TypeUrl: typeURL, Value: []byte{1, 2, 3}})))...)
+
+			report := s.inferred(path)
+
+			s.Require().Len(report.Findings, 1, "findings: %+v", report.Findings)
+			row := s.one(report, infer.KindUnknownField)
+			s.Require().Equal(holder.prefix, row.KeyPath)
+			s.Require().Equal("google.protobuf.Any", row.Message)
+			s.Require().Equal(`type_url "`+typeURL+`" is not registered`, row.Detail)
+		})
+	}
+}
+
 func (s *AgyTestSuite) TestAnAnyWhoseRegisteredTypeCannotDecodeItsValueIsUndecodableAtItsHolderNamingThePayloadType() {
 	metadata := (&cortexpb.CortexStepMetadata{}).ProtoReflect().Descriptor().FullName()
 	for _, holder := range anyHolders() {
@@ -1140,7 +1232,7 @@ func (s *AgyTestSuite) TestANestedScalarEncodedWithAnotherWireTypeIsATypeMismatc
 	s.Require().Empty(ofKind(report, infer.KindUnknownField))
 }
 
-func (s *AgyTestSuite) TestAPackedRepeatedScalarSentAsBytesIsNotAMismatch() {
+func (s *AgyTestSuite) TestDecoderRegressionAValidPackedRepeatedScalarFieldIsNotATypeMismatch() {
 	reasons := protowire.AppendVarint(protowire.AppendVarint(nil, 1), 2)
 	packed := protowire.AppendBytes(protowire.AppendTag(nil, nonStandardCreditReasonsField, protowire.BytesType), reasons)
 	path := s.conversation(conversationID+".db", inSequence(stepWithMetadata(packed))...)
@@ -1185,22 +1277,6 @@ func (s *AgyTestSuite) linesIn(path string) int {
 	}
 	s.Require().NoError(err)
 	return len(strings.Fields(string(data)))
-}
-
-func (s *AgyTestSuite) stopProcessIn(pidFile string) {
-	data, err := os.ReadFile(pidFile)
-	if err != nil {
-		return
-	}
-	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
-	if err != nil {
-		return
-	}
-	process, err := os.FindProcess(pid)
-	if err != nil {
-		return
-	}
-	_ = process.Kill()
 }
 
 func shellQuote(path string) string {

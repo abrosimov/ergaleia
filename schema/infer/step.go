@@ -95,8 +95,9 @@ func (c *protoCheck) message(m protoreflect.Message, raw []byte, path string) {
 	})
 }
 
-// messageEncodings gives, by field number, the encoding of each occurrence of a field that decodes as a message:
-// one per element of a list, and the occurrences of a singular field, which decoding merges.
+// messageEncodings gives, by field number, the encoding of each occurrence of a declared or extension field that
+// decodes as a message: one per element of a list, and the occurrences of a singular field, which decoding merges.
+// An occurrence of a oneof member discards those collected for its other members, as decoding resets the oneof.
 func messageEncodings(desc protoreflect.MessageDescriptor, raw []byte) map[protowire.Number][][]byte {
 	var encoded map[protowire.Number][][]byte
 	for len(raw) > 0 {
@@ -110,8 +111,18 @@ func messageEncodings(desc protoreflect.MessageDescriptor, raw []byte) map[proto
 		}
 		value := raw[tagSize : tagSize+valueSize]
 		raw = raw[tagSize+valueSize:]
-		field := desc.Fields().ByNumber(number)
-		if field != nil && (field.Message() == nil || !acceptsWireType(field, wireType)) {
+		field := fieldOrExtension(desc, number)
+		if field == nil || !acceptsWireType(field, wireType) {
+			continue
+		}
+		if oneof := field.ContainingOneof(); oneof != nil {
+			for i := range oneof.Fields().Len() {
+				if member := oneof.Fields().Get(i); member.Number() != number {
+					delete(encoded, member.Number())
+				}
+			}
+		}
+		if field.Message() == nil {
 			continue
 		}
 		var payload []byte
@@ -133,6 +144,17 @@ func messageEncodings(desc protoreflect.MessageDescriptor, raw []byte) map[proto
 		encoded[number] = append(encoded[number], payload)
 	}
 	return encoded
+}
+
+func fieldOrExtension(desc protoreflect.MessageDescriptor, number protowire.Number) protoreflect.FieldDescriptor {
+	if field := desc.Fields().ByNumber(number); field != nil {
+		return field
+	}
+	extension, err := protoregistry.GlobalTypes.FindExtensionByNumber(desc.FullName(), number)
+	if err != nil {
+		return nil
+	}
+	return extension.TypeDescriptor()
 }
 
 // Decoding keeps a declared field whose wire type its kind does not accept with the unknown fields.

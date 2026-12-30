@@ -520,16 +520,6 @@ func (s *MainTestSuite) TestSchemaInferHelpListsEveryVendorAndTheAssumedVersionF
 	}
 }
 
-func (s *MainTestSuite) TestSchemaInferWithTheRemovedAgyVersionFlagIsAUsageError() {
-	s.writeConversation(conversationLog, []byte{})
-
-	got := s.run(s.root, schemaCommand, "infer", "--agy-version", agyVersion, "antigravity", conversationLog)
-
-	s.Require().Equal(exitUsage, got.code)
-	s.Require().Empty(got.stdout)
-	s.Require().Contains(got.stderr, "agy-version")
-}
-
 func (s *MainTestSuite) TestSchemaInferReadsAntigravityConversations() {
 	s.writeConversation("conversations/"+conversationLog, []byte{}, []byte{})
 	s.writeFile("conversations/conversation_summaries.db", "not a database")

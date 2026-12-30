@@ -17,6 +17,7 @@ import (
 	"github.com/stretchr/testify/suite"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/anypb"
 
 	// Registers the pure-Go SQLite driver as "sqlite".
 	_ "modernc.org/sqlite"
@@ -220,6 +221,67 @@ func withNestedUnknown() []byte {
 	}
 	metadata = append(metadata, unknown(unknownNumber, protowire.VarintType)...)
 	return protowire.AppendBytes(protowire.AppendTag(nil, metadataField, protowire.BytesType), metadata)
+}
+
+type anyHolder struct {
+	name    string
+	prefix  string
+	holding func(*anypb.Any) *geminicoder.Step
+}
+
+func anyHolders() []anyHolder {
+	return []anyHolder{
+		{
+			name:   "user_input.side_channels",
+			prefix: "user_input.side_channels[]",
+			holding: func(a *anypb.Any) *geminicoder.Step {
+				return &geminicoder.Step{Step: &geminicoder.Step_UserInput{UserInput: &cortexpb.CortexStepUserInput{SideChannels: []*anypb.Any{a}}}}
+			},
+		},
+		{
+			name:   "planner_response.passback_context",
+			prefix: "planner_response.passback_context[]",
+			holding: func(a *anypb.Any) *geminicoder.Step {
+				return &geminicoder.Step{Step: &geminicoder.Step_PlannerResponse{PlannerResponse: &cortexpb.CortexStepPlannerResponse{PassbackContext: []*anypb.Any{a}}}}
+			},
+		},
+		{
+			name:   "generic.result.payload",
+			prefix: "generic.result.payload",
+			holding: func(a *anypb.Any) *geminicoder.Step {
+				return &geminicoder.Step{Step: &geminicoder.Step_Generic{Generic: &cortexpb.CortexStepGeneric{Result: &cortexpb.GenericStepResult{Payload: a}}}}
+			},
+		},
+		{
+			name:   "attachments",
+			prefix: "attachments[]",
+			holding: func(a *anypb.Any) *geminicoder.Step {
+				return &geminicoder.Step{Attachments: []*anypb.Any{a}}
+			},
+		},
+	}
+}
+
+func metadataAny(extra ...[]byte) *anypb.Any {
+	value, err := proto.Marshal(&cortexpb.CortexStepMetadata{StepGenerationVersion: 3})
+	if err != nil {
+		panic(err)
+	}
+	for _, e := range extra {
+		value = append(value, e...)
+	}
+	return &anypb.Any{
+		TypeUrl: "type.googleapis.com/" + string((&cortexpb.CortexStepMetadata{}).ProtoReflect().Descriptor().FullName()),
+		Value:   value,
+	}
+}
+
+func marshalStep(st *geminicoder.Step) []byte {
+	payload, err := proto.Marshal(st)
+	if err != nil {
+		panic(err)
+	}
+	return payload
 }
 
 func withUnknownInEachInteraction(count int) []byte {
@@ -568,6 +630,62 @@ func (s *AgyTestSuite) TestAnUnknownFieldInEachElementOfARepeatedMessageIsCounte
 	s.Require().Equal("completed_interactions[].999", row.KeyPath)
 	s.Require().Equal(string(interaction), row.Message)
 	s.Require().Equal(2, row.Count)
+}
+
+func (s *AgyTestSuite) TestAnUnknownFieldInsideAnAnyIsFoundThroughItsRegisteredType() {
+	metadata := (&cortexpb.CortexStepMetadata{}).ProtoReflect().Descriptor().FullName()
+	for _, holder := range anyHolders() {
+		s.Run(holder.name, func() {
+			path := s.conversation(conversationID+".db", inSequence(marshalStep(holder.holding(metadataAny(unknown(unknownNumber, protowire.VarintType)))))...)
+
+			report := s.inferred(path)
+
+			row := s.one(report, infer.KindUnknownField)
+			s.Require().Equal(string(metadata), row.Message)
+			s.Require().True(strings.HasPrefix(row.KeyPath, holder.prefix), "key path %q does not name the way through %q", row.KeyPath, holder.prefix)
+			s.Require().True(strings.HasSuffix(row.KeyPath, ".999"), "key path %q does not end at the unknown field", row.KeyPath)
+			s.Require().Equal([]string{"varint"}, row.Observed)
+			s.Require().Equal(1, row.Count)
+			s.Require().Equal(&infer.Location{File: path, Line: 1}, row.First)
+			s.Require().True(report.Drift())
+		})
+	}
+}
+
+func (s *AgyTestSuite) TestAnAnyWhoseRegisteredPayloadIsCleanReportsNoDrift() {
+	for _, holder := range anyHolders() {
+		s.Run(holder.name, func() {
+			path := s.conversation(conversationID+".db", inSequence(marshalStep(holder.holding(metadataAny())))...)
+
+			report := s.inferred(path)
+
+			s.Require().Equal(1, report.Records)
+			s.Require().Empty(report.Findings)
+		})
+	}
+}
+
+func (s *AgyTestSuite) TestADeclaredMessageFieldArrivingAsAVarintIsNamedByItsDeclaredFieldNotItsNumber() {
+	payload := protowire.AppendVarint(protowire.AppendTag(nil, metadataField, protowire.VarintType), 1)
+	path := s.conversation(conversationID+".db", inSequence(payload)...)
+	declared := (&cortexpb.CortexStepMetadata{}).ProtoReflect().Descriptor().Name()
+
+	report := s.inferred(path)
+
+	drift := 0
+	for _, f := range report.Findings {
+		if f.Drift {
+			drift++
+		}
+	}
+	s.Require().Equal(1, drift, "findings: %v", report.Findings)
+	row := report.Findings[0]
+	s.Require().Equal("metadata", row.KeyPath, "finding: %+v", row)
+	s.Require().Equal(stepMessage, row.Message)
+	s.Require().Equal(&infer.Location{File: path, Line: 1}, row.First)
+	described := strings.Join(append([]string{row.Detail}, row.Observed...), " ")
+	s.Require().Contains(described, string(declared), "the declared type is not named: %+v", row)
+	s.Require().Contains(described, "varint", "the observed wire type is not named: %+v", row)
 }
 
 func (s *AgyTestSuite) TestEachWireTypeOfAnUnknownFieldIsNamed() {

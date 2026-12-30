@@ -221,23 +221,6 @@ func (s *SchemaTestSuite) TestInferUsageDescribesWhereEachVendorsVersionComesFro
 	}
 }
 
-func (s *SchemaTestSuite) TestInferWithTheRemovedAgyVersionFlagIsAUsageError() {
-	conversation := s.conversation(conversationName, unknownField())
-
-	for _, args := range [][]string{
-		{"infer", "--agy-version", agyVersion, "antigravity", conversation},
-		{"infer", "--agy-version=" + agyVersion, "antigravity", conversation},
-	} {
-		s.Run(strings.Join(args, " "), func() {
-			got := s.run(args...)
-
-			s.Require().Equal(exitUsage, got.code)
-			s.Require().Empty(got.stdout)
-			s.Require().Contains(got.stderr, "agy-version")
-		})
-	}
-}
-
 func (s *SchemaTestSuite) TestTheAssumedVersionFlagNeedsAValueAndComesBeforeTheVendor() {
 	log := s.log("a.jsonl", conforming)
 

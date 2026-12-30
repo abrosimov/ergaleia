@@ -18,7 +18,7 @@ const (
 	// KindInvalidJSON is a JSON log line that is not JSON, not a JSON object, or nested too deep to read.
 	KindInvalidJSON Kind = "invalid_json"
 	// KindUndecodable is a record the harness could not hand over, a binary record that does not decode as its
-	// step message, or a google.protobuf.Any payload that does not decode as its registered type.
+	// step or metadata message, or a google.protobuf.Any payload that does not decode as its registered type.
 	KindUndecodable Kind = "undecodable"
 	// KindUnresolvedVersion is a record whose version is missing or unparseable, or resolves to no catalogue
 	// revision built into the binary; the detail says which.
@@ -30,6 +30,9 @@ const (
 	// KindUnknownField is a field number of a binary record that its message does not declare, or a
 	// google.protobuf.Any whose type URL is not registered in the binary.
 	KindUnknownField Kind = "unknown_field"
+	// KindUnknownEnumValue is a number in an enum field of a binary record that its enum does not declare, in a
+	// singular or repeated field or a map value, at any depth.
+	KindUnknownEnumValue Kind = "unknown_enum_value"
 	// KindTypeMismatch is a JSON value its field would not decode from as proto-JSON, or a declared field of a
 	// binary record encoded with a wire type its type does not accept.
 	KindTypeMismatch Kind = "type_mismatch"
@@ -51,6 +54,7 @@ var kindOrder = []Kind{
 	KindUnknownRecordType,
 	KindNewKey,
 	KindUnknownField,
+	KindUnknownEnumValue,
 	KindTypeMismatch,
 	KindRecordTypeNeverSeen,
 	KindFieldNeverSeen,
@@ -78,14 +82,20 @@ func compareDriftFirst(a, b Kind) int {
 type Location struct {
 	// File is the log as it was reached: a path of [Options.Paths], or a path under a directory of it.
 	File string `json:"file"`
-	// Line is the record's position in its log, as [harness.Record.Line] gives it.
+	// Line is the record's position in its log, as [harness.Record.Line] gives it: among the log's metadata
+	// records for a metadata record, otherwise among its other records.
 	Line int `json:"line"`
+	// Metadata says the record is a [harness.MetadataMessage] record.
+	Metadata bool `json:"metadata,omitempty"`
 }
 
-// String returns "file:line", or "-" for a nil Location.
+// String returns "file:line", "file:metadata:line" for a metadata record, or "-" for a nil Location.
 func (l *Location) String() string {
 	if l == nil {
 		return emptyCell
+	}
+	if l.Metadata {
+		return l.File + ":metadata:" + strconv.Itoa(l.Line)
 	}
 	return l.File + ":" + strconv.Itoa(l.Line)
 }
@@ -113,10 +123,11 @@ type Finding struct {
 	// names where the version was looked for.
 	KeyPath string `json:"key_path,omitempty"`
 	// Detail is the reason for a [KindInvalidJSON], [KindUndecodable] or [KindUnresolvedVersion], the declared
-	// type for a [KindTypeMismatch], or the type URL of a google.protobuf.Any that is not registered.
+	// type for a [KindTypeMismatch], the enum's full name for a [KindUnknownEnumValue], or the type URL of a
+	// google.protobuf.Any that is not registered.
 	Detail string `json:"detail,omitempty"`
-	// Observed lists, sorted, what the records held at the key path: JSON types for a JSON record, wire types for
-	// a binary one.
+	// Observed lists, sorted as text, what the records held at the key path: JSON types for a JSON record, wire
+	// types for a binary one, and the undeclared numbers for a [KindUnknownEnumValue].
 	Observed []string `json:"observed,omitempty"`
 	// Count is the number of records with the finding; for [KindFieldNeverSeen], the number of records of its type,
 	// and 0 for [KindRecordTypeNeverSeen].
@@ -131,7 +142,7 @@ type Report struct {
 	Vendor string `json:"vendor"`
 	// Files is the number of logs read.
 	Files int `json:"files"`
-	// Records is the number of records read.
+	// Records is the number of records read, metadata records included.
 	Records int `json:"records"`
 	// Findings are sorted with drift first, then by application version, revision, record type and key path.
 	Findings []Finding `json:"findings"`

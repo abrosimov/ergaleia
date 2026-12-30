@@ -105,25 +105,28 @@ func compareVersionText(a, b string) int {
 }
 
 const (
-	reasonNoVersion        = "no version in the record or its file"
-	reasonUnparseable      = "version is not dotted numbers"
-	reasonBelowCatalogue   = "version below every catalogue entry"
-	reasonNotInCatalogue   = "no catalogue entry for the version"
-	reasonRevisionNotBuilt = "catalogue revision not built into this binary"
-	reasonNoStepMessage    = "catalogue entry names no step message"
+	reasonNoVersion         = "no version in the record or its file"
+	reasonUnparseable       = "version is not dotted numbers"
+	reasonBelowCatalogue    = "version below every catalogue entry"
+	reasonNotInCatalogue    = "no catalogue entry for the version"
+	reasonRevisionNotBuilt  = "catalogue revision not built into this binary"
+	reasonNoStepMessage     = "catalogue entry names no step message"
+	reasonNoMetadataMessage = "catalogue entry names no metadata message"
 )
 
 type catalogueEntry struct {
-	version       version
-	revision      string
-	stepMessage   string
-	laterVersions bool
+	version         version
+	revision        string
+	stepMessage     string
+	metadataMessage string
+	laterVersions   bool
 }
 
 type resolution struct {
-	revision    string
-	stepMessage string
-	reason      string
+	revision        string
+	stepMessage     string
+	metadataMessage string
+	reason          string
 }
 
 type resolver struct {
@@ -142,10 +145,11 @@ func newResolver(catalogue *schemacataloguev1.Catalogue, vendor string) (*resolv
 			return nil, fmt.Errorf("catalogue entry %s %q: version is not dotted numbers", vendor, entry.GetAppVersion())
 		}
 		r.entries = append(r.entries, catalogueEntry{
-			version:       v,
-			revision:      entry.GetSchemaRevision(),
-			stepMessage:   entry.GetStepMessage(),
-			laterVersions: entry.GetLaterVersions(),
+			version:         v,
+			revision:        entry.GetSchemaRevision(),
+			stepMessage:     entry.GetStepMessage(),
+			metadataMessage: entry.GetMetadataMessage(),
+			laterVersions:   entry.GetLaterVersions(),
 		})
 	}
 	if len(r.entries) == 0 {
@@ -182,7 +186,7 @@ func (r *resolver) lookup(appVersion string) resolution {
 	case best == nil:
 		return resolution{reason: reasonBelowCatalogue}
 	case best.laterVersions || best.version.compare(v) == 0:
-		return resolution{revision: best.revision, stepMessage: best.stepMessage}
+		return resolution{revision: best.revision, stepMessage: best.stepMessage, metadataMessage: best.metadataMessage}
 	default:
 		return resolution{reason: reasonNotInCatalogue}
 	}

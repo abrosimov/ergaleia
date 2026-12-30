@@ -3,8 +3,9 @@
 //
 // Each record is matched to a schema revision through the catalogue entry for its application version, then
 // checked against the message of that revision it belongs to: a JSON record by its keys and value types, a binary
-// protobuf record by the fields its encoding carries, including those inside google.protobuf.Any payloads whose
-// type is registered. The report aggregates the findings; [Kind.Drift] says which of them are drift.
+// protobuf record, a step or a conversation's metadata, by the fields its encoding carries and the numbers of its
+// enum fields, including those inside google.protobuf.Any payloads whose type is registered. The report aggregates
+// the findings; [Kind.Drift] says which of them are drift.
 package infer
 
 import (
@@ -37,8 +38,10 @@ type Options struct {
 	// Paths are the logs to read. A path to a file is read as a log whatever its name; a path to a directory is
 	// searched at any depth for the files the harness's IsLog accepts. A directory named through a symbolic link
 	// is searched at its target. Within a directory, a log that is a symbolic link is read through it, and skipped
-	// when its target does not exist. A file reached more than once, by name or through a directory, is read once,
-	// under the first name it was reached by. A path that does not exist is an error.
+	// when its target does not exist. A log found in a directory is read at the path the search visited and named,
+	// in the report, by the directory's path as given joined with the log's path below it. A file reached more than
+	// once, by name or through a directory, is read once, under the first name it was reached by. A path that does
+	// not exist is an error.
 	Paths []string
 	// Draft adds to the report draft proto for the unknown record types and new keys of JSON records; binary
 	// records add nothing to it.
@@ -78,11 +81,11 @@ func Run(ctx context.Context, h harness.Harness, opts Options) (*Report, error) 
 		assumedVersion: opts.AssumeHarnessVersion,
 		findings:       newAggregator(),
 		revisions:      map[string]*revisionState{},
-		steps:          map[string]protoreflect.MessageType{},
+		messageTypes:   map[string]protoreflect.MessageType{},
 	}
 	for _, file := range files {
 		if err := ctx.Err(); err != nil {
-			return nil, fmt.Errorf("stopped before %s: %w", file, err)
+			return nil, fmt.Errorf("stopped before %s: %w", file.name, err)
 		}
 		if err := a.scanFile(ctx, file); err != nil {
 			return nil, err
@@ -135,7 +138,7 @@ type analysis struct {
 	assumedVersion string
 	findings       *aggregator
 	revisions      map[string]*revisionState
-	steps          map[string]protoreflect.MessageType
+	messageTypes   map[string]protoreflect.MessageType
 	records        int
 }
 
@@ -156,23 +159,23 @@ func (a *analysis) revisionState(name string) *revisionState {
 	return state
 }
 
-func (a *analysis) scanFile(ctx context.Context, path string) error {
-	versionOf := a.versions(path)
-	return a.harness.ReadLog(ctx, path, func(record harness.Record) error {
-		a.analyseRecord(path, versionOf, record)
+func (a *analysis) scanFile(ctx context.Context, file logFile) error {
+	versionOf := a.versions(file.path)
+	return a.harness.ReadLog(ctx, file.path, func(record harness.Record) error {
+		a.analyseRecord(file.name, versionOf, record)
 		return nil
 	})
 }
 
 func (a *analysis) analyseRecord(path string, versionOf func(harness.Record) string, logged harness.Record) {
 	a.records++
-	at := &Location{File: path, Line: logged.Line}
+	at := &Location{File: path, Line: logged.Line, Metadata: logged.Message == harness.MetadataMessage}
 	switch {
 	case logged.Err != nil:
 		a.findings.add(findingKey{kind: KindUndecodable, detail: logged.Err.Error(), file: path}, at, "")
 		return
 	case logged.Proto != nil:
-		a.analyseStep(path, versionOf(logged), logged.Proto, at)
+		a.analyseProto(path, versionOf(logged), logged, at)
 		return
 	}
 	record, err := parseLine(logged.JSON)

@@ -8,7 +8,14 @@ import (
 	"path/filepath"
 )
 
-func collectFiles(paths []string, isLog func(fileName string) bool) ([]string, error) {
+// A log is read at path and reported under name. They differ for a log found in a directory named through a link,
+// where name, cleaned lexically, can point at another file or none.
+type logFile struct {
+	name string
+	path string
+}
+
+func collectFiles(paths []string, isLog func(fileName string) bool) ([]logFile, error) {
 	set := &fileSet{seen: map[string]bool{}}
 	for _, path := range paths {
 		info, err := os.Stat(path)
@@ -16,7 +23,7 @@ func collectFiles(paths []string, isLog func(fileName string) bool) ([]string, e
 			return nil, fmt.Errorf("reading the logs: %w", err)
 		}
 		if !info.IsDir() {
-			if err := set.add(path); err != nil {
+			if err := set.add(logFile{name: path, path: path}); err != nil {
 				return nil, fmt.Errorf("reading the logs: %w", err)
 			}
 			continue
@@ -29,22 +36,22 @@ func collectFiles(paths []string, isLog func(fileName string) bool) ([]string, e
 }
 
 type fileSet struct {
-	files []string
+	files []logFile
 	seen  map[string]bool
 }
 
-func (s *fileSet) add(path string) error {
-	resolved, err := filepath.EvalSymlinks(path)
+func (s *fileSet) add(file logFile) error {
+	resolved, err := filepath.EvalSymlinks(file.path)
 	if err != nil {
-		return fmt.Errorf("resolving %s: %w", path, err)
+		return fmt.Errorf("resolving %s: %w", file.name, err)
 	}
 	resolved, err = filepath.Abs(resolved)
 	if err != nil {
-		return fmt.Errorf("resolving %s: %w", path, err)
+		return fmt.Errorf("resolving %s: %w", file.name, err)
 	}
 	if !s.seen[resolved] {
 		s.seen[resolved] = true
-		s.files = append(s.files, path)
+		s.files = append(s.files, file)
 	}
 	return nil
 }
@@ -75,6 +82,6 @@ func (s *fileSet) walk(dir string, isLog func(fileName string) bool) error {
 		if err != nil {
 			return fmt.Errorf("naming %s under %s: %w", p, dir, err)
 		}
-		return s.add(filepath.Join(dir, rel))
+		return s.add(logFile{name: filepath.Join(dir, rel), path: p})
 	})
 }

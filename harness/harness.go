@@ -8,15 +8,29 @@ import (
 	"encoding/json"
 )
 
+// CatalogueMessage names the message of a schema catalogue entry that a binary protobuf record is read as.
+type CatalogueMessage int
+
+const (
+	// StepMessage is the entry's step message, one step of a conversation.
+	StepMessage CatalogueMessage = iota
+	// MetadataMessage is the entry's metadata message, the metadata of a whole conversation.
+	MetadataMessage
+)
+
 // Record is one record of a session log. A harness sets exactly one of JSON, Proto and Err.
 type Record struct {
-	// Line is the 1-based position of the record in its log.
+	// Line is the 1-based position of the record in its log. Metadata records are numbered apart from the steps:
+	// Line is then the record's position among the log's metadata records.
 	Line int
 	// JSON is a record of a JSON log, as written.
 	JSON json.RawMessage
-	// Proto is a binary protobuf record, read as the step message of the catalogue revision its version
-	// resolves to. An empty payload is an empty, non-nil slice.
+	// Proto is a binary protobuf record, read as the catalogue message that Message names, of the revision its
+	// version resolves to. An empty payload is an empty, non-nil slice.
 	Proto []byte
+	// Message names the catalogue message a Proto record is, or an Err record would have been; the zero value is
+	// StepMessage. A JSON record leaves it zero.
+	Message CatalogueMessage
 	// Err says why the record could not be handed over as JSON or Proto.
 	Err error
 }

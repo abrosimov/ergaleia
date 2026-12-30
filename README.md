@@ -92,15 +92,20 @@ and `<cascade_id>.db` for Antigravity (`~/.gemini/antigravity-cli/conversations`
 `conversation_summaries.db` is not read. A directory named through a symbolic link is searched.
 In a directory, a log that is a symbolic link is read through it, and skipped when its target
 does not exist; a named path that does not exist is an error. A file reached more than once,
-through a directory or by name, is read once. Flags come before the vendor.
+through a directory or by name, is read once. A log found in a directory is read at the path the
+search visited and reported under the directory's path as given joined with the log's path below
+it. Flags come before the vendor.
 
 An Antigravity conversation is a SQLite database, opened read-only; each row of its `steps` table
-is one record, numbered by its `idx` plus one. A conversation with a write-ahead log
-(`<cascade_id>.db-wal`) is read from a copy of the database and its log in a temporary directory,
-removed afterwards, because applying the log needs write access. A conversation that `agy` is
-writing while it is read may read inconsistently or fail: a database without a write-ahead log is
-opened as immutable, without locks, and a database with one is copied together with its log, not
-atomically.
+is one record, numbered by its `idx` plus one. Each row of its `trajectory_metadata_blob` table,
+usually the one row `main`, is a metadata record, read after the steps and numbered apart from
+them by its position in `id` order: its location reads `file:metadata:<n>`, with
+`"metadata": true` in JSON. A conversation without that table has no metadata records. A conversation with a
+write-ahead log (`<cascade_id>.db-wal`) is read from a copy of the database and its log in a
+temporary directory, removed afterwards, because applying the log needs write access. A
+conversation that `agy` is writing while it is read may read inconsistently or fail: a database
+without a write-ahead log is opened as immutable, without locks, and a database with one is
+copied together with its log, not atomically.
 
 Each record is matched to a schema revision through the schema catalogue: the vendor's entry with
 the greatest application version not above the record's, provided that entry reads later
@@ -118,9 +123,11 @@ for those, assume the version. When `agy` is not on `PATH`, fails, gives no answ
 seconds, or prints anything but a version of the form `x.y.z`, every record is an
 `unresolved version`, and its key path names the `agy` that was run and why it gave no version,
 such as `agy --version (/opt/homebrew/bin/agy) printed no version`. Each step decodes as the
-entry's step message. A `google.protobuf.Any` inside a step is looked into: its `type_url` is
-resolved among the message types built into the binary, and its payload is checked as that type,
-the key path continuing from the `Any` field to the payload's own fields.
+entry's step message, and each metadata record as its metadata message; both are checked alike,
+and the rest of this section says "step" for either. A `google.protobuf.Any` inside a step is
+looked into: its `type_url` is resolved among the message types built into the binary, and its
+payload is checked as that type, the key path continuing from the `Any` field to the payload's
+own fields.
 
 `--assume-harness-version` names the version that wrote the logs, for every vendor: each record
 is resolved as that version, whatever version the record carries and however its vendor would
@@ -130,11 +137,12 @@ find one, and `agy` is not run. An `unresolved version` then has the key path
 | Finding | Meaning | Drift |
 |---|---|---|
 | `invalid json` | A line is not JSON, not a JSON object, or nested deeper than 10000 levels | yes |
-| `undecodable` | An Antigravity step that does not decode as the step message, or whose `step_format` says it is not one; or an `Any` payload that does not decode as its type, keyed by the path of the `Any` | yes |
+| `undecodable` | An Antigravity step that does not decode as the step message, or whose `step_format` says it is not one; a metadata record that does not decode as the metadata message; or an `Any` payload that does not decode as its type, keyed by the path of the `Any` | yes |
 | `unresolved version` | The record has no version, or the catalogue has no revision for it | yes |
 | `unknown record type` | No message's discriminators match; named by the values at the discriminator keys, e.g. `type=event_msg,payload.type=foo`, or `(none)` without a type | yes |
 | `new key` | An object key that no field has as its JSON name; `google.protobuf.Struct`, `ListValue` and `Value` fields are not looked into | yes |
 | `unknown field` | A field number in an Antigravity step that its message does not declare, at any depth; the key path ends in the number, the message column names the message it appeared in, and the observed column its wire types. Also an `Any` whose `type_url` names no type built into the binary: the key path is that of the `Any`, the message is `google.protobuf.Any`, and the detail names the type URL | yes |
+| `unknown enum value` | A number in an enum field of an Antigravity step that its enum does not declare, such as a step type added by a newer `agy`, in a singular or repeated field or a map value, at any depth: the key path ends in the field's name, the message column names the message holding the field, the detail is the enum's full name, and the observed column the numbers | yes |
 | `type mismatch` | A JSON value the field would not decode from as proto-JSON, such as a boolean for a number or an integer out of the field's range; a null field value is always accepted. In an Antigravity step, a declared field encoded with a wire type its type does not take, such as a varint for a message, at any depth: the key path ends in the field's name, the detail is its declared type, and the observed column the wire types | yes |
 | `record type never seen` | A message no record matched | no |
 | `field never seen` | A field no record of its type carried | no |
@@ -143,8 +151,9 @@ Findings are aggregated, not listed per line: each row counts the records with t
 for one application version, revision, record type and key path, and names the first `file:line`
 where it occurred. Key paths join object keys, or the proto field names of an Antigravity step,
 with `.`, with `[]` for the elements of a list and `{}` for the values of a map. The report holds
-key paths, JSON types, wire types, declared types, discriminator values and the type URLs of
-unregistered `Any` payloads, never other record content. `--json` prints the same report as JSON.
+key paths, JSON types, wire types, declared types, discriminator values, undeclared enum numbers
+and the type URLs of unregistered `Any` payloads, never other record content. `--json` prints the
+same report as JSON.
 
 `--draft` adds, after the report, a draft message for each unknown record type, with its `record`
 option and fields inferred from the records (`string`, `bool`, `int64`, `double`, nested messages

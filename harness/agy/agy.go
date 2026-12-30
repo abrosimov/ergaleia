@@ -1,5 +1,6 @@
 // Package agy reads the conversations of Antigravity (agy): SQLite databases named <cascade_id>.db whose steps
-// table holds each step as a binary protobuf message.
+// table holds each step as a binary protobuf message, and whose trajectory_metadata_blob table holds the
+// conversation's metadata as another.
 package agy
 
 import (
@@ -28,9 +29,11 @@ import (
 )
 
 const (
-	vendor     = "antigravity"
-	executable = "agy"
-	stepsQuery = "SELECT idx, step_format, step_payload FROM steps ORDER BY idx"
+	vendor             = "antigravity"
+	executable         = "agy"
+	stepsQuery         = "SELECT idx, step_format, step_payload FROM steps ORDER BY idx"
+	metadataTableQuery = "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'trajectory_metadata_blob'"
+	metadataQuery      = "SELECT data FROM trajectory_metadata_blob ORDER BY id"
 	// The step_format of a step_payload that is a whole step message.
 	stepMessageFormat = 0
 	walSuffix         = "-wal"
@@ -134,6 +137,8 @@ func installedVersion() (version, source string) {
 	return printed, source
 }
 
+// ReadLog visits the steps in idx order, then the rows of the trajectory_metadata_blob table in id order as
+// metadata records. A conversation without that table has no metadata records.
 func (c *conversations) ReadLog(ctx context.Context, path string, visit func(harness.Record) error) (err error) {
 	db, closeDB, err := open(path)
 	if err != nil {
@@ -144,6 +149,13 @@ func (c *conversations) ReadLog(ctx context.Context, path string, visit func(har
 			err = errors.Join(err, fmt.Errorf("closing the conversation %s: %w", path, closeErr))
 		}
 	}()
+	if err := readSteps(ctx, db, path, visit); err != nil {
+		return err
+	}
+	return readMetadata(ctx, db, path, visit)
+}
+
+func readSteps(ctx context.Context, db *sql.DB, path string, visit func(harness.Record) error) (err error) {
 	rows, err := db.QueryContext(ctx, stepsQuery)
 	if err != nil {
 		return fmt.Errorf("reading the steps of %s: %w", path, err)
@@ -177,6 +189,44 @@ func (c *conversations) ReadLog(ctx context.Context, path string, visit func(har
 	}
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("reading the steps of %s: %w", path, err)
+	}
+	return nil
+}
+
+func readMetadata(ctx context.Context, db *sql.DB, path string, visit func(harness.Record) error) (err error) {
+	var tables int
+	if err := db.QueryRowContext(ctx, metadataTableQuery).Scan(&tables); err != nil {
+		return fmt.Errorf("looking for the metadata of %s: %w", path, err)
+	}
+	if tables == 0 {
+		return nil
+	}
+	rows, err := db.QueryContext(ctx, metadataQuery)
+	if err != nil {
+		return fmt.Errorf("reading the metadata of %s: %w", path, err)
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("closing the metadata of %s: %w", path, closeErr))
+		}
+	}()
+	for line := 1; rows.Next(); line++ {
+		var data []byte
+		if err := rows.Scan(&data); err != nil {
+			return fmt.Errorf("reading a metadata record of %s: %w", path, err)
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return fmt.Errorf("stopped reading %s at metadata record %d: %w", path, line, ctxErr)
+		}
+		if data == nil {
+			data = []byte{}
+		}
+		if err := visit(harness.Record{Line: line, Proto: data, Message: harness.MetadataMessage}); err != nil {
+			return err
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("reading the metadata of %s: %w", path, err)
 	}
 	return nil
 }

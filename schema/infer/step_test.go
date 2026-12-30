@@ -451,7 +451,7 @@ func (s *StepTestSuite) TestCleanMessageValuedMapEntriesAreNotDrift() {
 	s.Require().Empty(report.Findings)
 }
 
-func (s *StepTestSuite) TestAMessageValuedMapValueThatDoesNotDecodeIsUndecodableAtTheMap() {
+func (s *StepTestSuite) TestAMessageValuedMapValueThatDoesNotDecodeMakesTheEnclosingPayloadUndecodable() {
 	truncated := protowire.AppendTag(nil, colourField, protowire.VarintType)
 
 	report, path := s.runSteps(swatchStep(pocketEntry("a", truncated)))
@@ -459,7 +459,7 @@ func (s *StepTestSuite) TestAMessageValuedMapValueThatDoesNotDecodeIsUndecodable
 	s.Require().Len(report.Findings, 1, "findings: %+v", report.Findings)
 	row := s.one(report, infer.KindUndecodable)
 	type where struct{ Message, KeyPath string }
-	s.Require().Equal(where{pocketMessage, "attachments[].pockets{}"}, where{row.Message, row.KeyPath})
+	s.Require().Equal(where{swatchMessage, "attachments[]"}, where{row.Message, row.KeyPath})
 	s.Require().NotEmpty(row.Detail)
 	s.Require().Equal(&infer.Location{File: path, Line: 1}, row.First)
 }

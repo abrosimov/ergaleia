@@ -3,6 +3,7 @@ package infer
 import (
 	"fmt"
 	"strconv"
+	"strings"
 
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
@@ -42,7 +43,13 @@ func (a *analysis) analyseStep(path, appVersion string, payload []byte, at *Loca
 		}, at, "")
 		return
 	}
-	check := &stepCheck{analysis: a, appVersion: appVersion, revision: res.revision, at: at}
+	check := &stepCheck{
+		analysis:   a,
+		appVersion: appVersion,
+		revision:   res.revision,
+		typePrefix: revisionTypePrefix(a.harness.Name(), res.revision),
+		at:         at,
+	}
 	check.message(step, "")
 }
 
@@ -62,6 +69,7 @@ type stepCheck struct {
 	analysis   *analysis
 	appVersion string
 	revision   string
+	typePrefix string
 	at         *Location
 	reported   map[findingKey]bool
 }
@@ -106,7 +114,7 @@ func (c *stepCheck) anyPayload(m protoreflect.Message, path string) {
 	if typeURL == "" && len(value) == 0 {
 		return
 	}
-	payloadType, err := protoregistry.GlobalTypes.FindMessageByURL(typeURL)
+	payloadType, err := c.payloadType(typeURL)
 	if err != nil {
 		c.finding(KindUnknownField, m.Descriptor(), path, fmt.Sprintf("type_url %q is not registered", typeURL), "")
 		return
@@ -117,6 +125,14 @@ func (c *stepCheck) anyPayload(m protoreflect.Message, path string) {
 		return
 	}
 	c.message(payload, path)
+}
+
+func (c *stepCheck) payloadType(typeURL string) (protoreflect.MessageType, error) {
+	name := typeURL[strings.LastIndexByte(typeURL, '/')+1:]
+	if found, err := protoregistry.GlobalTypes.FindMessageByName(protoreflect.FullName(c.typePrefix + name)); err == nil {
+		return found, nil
+	}
+	return protoregistry.GlobalTypes.FindMessageByURL(typeURL)
 }
 
 func (c *stepCheck) field(field protoreflect.FieldDescriptor, value protoreflect.Value, path string) {
@@ -179,8 +195,7 @@ func acceptsWireType(field protoreflect.FieldDescriptor, wireType protowire.Type
 	default:
 		return false
 	}
-	packed := field.IsList() && want != protowire.BytesType && want != protowire.StartGroupType && wireType == protowire.BytesType
-	return wireType == want || packed
+	return wireType == want
 }
 
 func fieldName(field protoreflect.FieldDescriptor) string {

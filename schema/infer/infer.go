@@ -56,7 +56,8 @@ type Options struct {
 // built into this binary.
 //
 // A record that does not match the schema is a finding, never an error. Run returns an error, and no report, when
-// the catalogue cannot be loaded, a path cannot be read or searched, h.ReadLog fails, or ctx is done while logs remain to be read.
+// the catalogue cannot be loaded, a path cannot be read or searched, h.ReadLog fails, or ctx is done while logs
+// remain to be read.
 func Run(ctx context.Context, h harness.Harness, opts Options) (*Report, error) {
 	catalogue, err := schemacataloguev1.Load()
 	if err != nil {

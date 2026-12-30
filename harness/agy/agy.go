@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	// Registers the step messages of the Antigravity revisions in the schema catalogue.
@@ -99,14 +100,25 @@ func (c *conversations) resolve() {
 // The Harness interface gives Versions and VersionKey no context, so the run is bounded by its own timeout.
 func installedVersion() (version, source string) {
 	path, err := exec.LookPath(executable)
-	if err != nil {
+	if errors.Is(err, exec.ErrNotFound) {
 		return "", "agy executable (not found on PATH)"
+	}
+	if err != nil {
+		return "", fmt.Sprintf("agy executable (%v)", err)
 	}
 	source = "agy --version (" + path + ")"
 	ctx, cancel := context.WithTimeout(context.Background(), versionTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, path, "--version")
-	// A child the killed agy leaves behind would otherwise hold its output open past the timeout.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		killErr := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if errors.Is(killErr, syscall.ESRCH) {
+			return os.ErrProcessDone
+		}
+		return killErr
+	}
+	// A descendant that left the process group would still hold the output open past the timeout.
 	cmd.WaitDelay = versionWaitDelay
 	out, err := cmd.Output()
 	switch {

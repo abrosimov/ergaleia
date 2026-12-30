@@ -2,6 +2,7 @@ package infer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -9,30 +10,29 @@ import (
 	"google.golang.org/protobuf/reflect/protoreflect"
 
 	schemacataloguev1 "github.com/abrosimov/ergaleia-proto/ergaleia/schemacatalogue/v1"
+
+	"github.com/abrosimov/ergaleia/harness"
 )
 
 const noRecordType = "(none)"
 
+var errNotJSON = errors.New("not valid JSON")
+
 type Options struct {
-	Vendor string
-	Paths  []string
-	Draft  bool
+	Paths []string
+	Draft bool
 }
 
-func Run(ctx context.Context, opts Options) (*Report, error) {
-	h, err := harnessFor(opts.Vendor)
-	if err != nil {
-		return nil, err
-	}
+func Run(ctx context.Context, h harness.Harness, opts Options) (*Report, error) {
 	catalogue, err := schemacataloguev1.Load()
 	if err != nil {
 		return nil, fmt.Errorf("loading the schema catalogue: %w", err)
 	}
-	res, err := newResolver(catalogue, h.name())
+	res, err := newResolver(catalogue, h.Name())
 	if err != nil {
 		return nil, err
 	}
-	files, err := collectFiles(opts.Paths, h.isLog)
+	files, err := collectFiles(opts.Paths, h.IsLog)
 	if err != nil {
 		return nil, err
 	}
@@ -42,12 +42,13 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		draft:     opts.Draft,
 		findings:  newAggregator(),
 		revisions: map[string]*revisionState{},
+		steps:     map[string]protoreflect.MessageType{},
 	}
 	for _, file := range files {
 		if err := ctx.Err(); err != nil {
 			return nil, fmt.Errorf("stopped before %s: %w", file, err)
 		}
-		if err := a.scanFile(file); err != nil {
+		if err := a.scanFile(ctx, file); err != nil {
 			return nil, err
 		}
 	}
@@ -92,11 +93,12 @@ func (s *revisionState) observeNewKey(desc protoreflect.MessageDescriptor, key s
 }
 
 type analysis struct {
-	harness   harness
+	harness   harness.Harness
 	resolver  *resolver
 	draft     bool
 	findings  *aggregator
 	revisions map[string]*revisionState
+	steps     map[string]protoreflect.MessageType
 	records   int
 }
 
@@ -105,7 +107,7 @@ func (a *analysis) revisionState(name string) *revisionState {
 		return state
 	}
 	var state *revisionState
-	if rev, ok := loadRevision(a.harness.name(), name); ok {
+	if rev, ok := loadRevision(a.harness.Name(), name); ok {
 		state = &revisionState{
 			rev:     rev,
 			types:   map[*recordMessage]*typeStats{},
@@ -117,26 +119,35 @@ func (a *analysis) revisionState(name string) *revisionState {
 	return state
 }
 
-func (a *analysis) scanFile(path string) error {
-	versionOf := a.harness.versionsIn(path)
-	return a.harness.readLog(path, func(record logRecord) {
+func (a *analysis) scanFile(ctx context.Context, path string) error {
+	versionOf := a.harness.Versions(path)
+	return a.harness.ReadLog(ctx, path, func(record harness.Record) error {
 		a.analyseRecord(path, versionOf, record)
+		return nil
 	})
 }
 
-func (a *analysis) analyseRecord(path string, versionOf func(record *node) string, logged logRecord) {
+func (a *analysis) analyseRecord(path string, versionOf func(harness.Record) string, logged harness.Record) {
 	a.records++
-	at := &Location{File: path, Line: logged.line}
-	record := logged.value
+	at := &Location{File: path, Line: logged.Line}
 	switch {
-	case logged.err != nil:
-		a.findings.add(findingKey{kind: KindInvalidJSON, detail: logged.err.Error(), file: path}, at, "")
+	case logged.Err != nil:
+		a.findings.add(findingKey{kind: KindUndecodable, detail: logged.Err.Error(), file: path}, at, "")
+		return
+	case logged.Proto != nil:
+		a.analyseStep(path, versionOf(logged), logged.Proto, at)
+		return
+	}
+	record, err := parseLine(logged.JSON)
+	switch {
+	case err != nil:
+		a.findings.add(findingKey{kind: KindInvalidJSON, detail: recordError(err).Error(), file: path}, at, "")
 		return
 	case record.kind != jsonObject:
 		a.findings.add(findingKey{kind: KindInvalidJSON, detail: "not a JSON object", file: path}, at, record.kind.String())
 		return
 	}
-	appVersion := versionOf(record)
+	appVersion := versionOf(logged)
 	res := a.resolver.resolve(appVersion)
 	var state *revisionState
 	if res.reason == "" {
@@ -145,13 +156,7 @@ func (a *analysis) analyseRecord(path string, versionOf func(record *node) strin
 		}
 	}
 	if res.reason != "" {
-		a.findings.add(findingKey{
-			kind:       KindUnresolvedVersion,
-			appVersion: appVersion,
-			revision:   res.revision,
-			keyPath:    a.harness.versionKey(),
-			detail:     res.reason,
-		}, at, "")
+		a.unresolved(appVersion, res, at)
 		return
 	}
 	message := state.rev.match(record)
@@ -167,6 +172,23 @@ func (a *analysis) analyseRecord(path string, versionOf func(record *node) strin
 	stats.records++
 	check := &recordCheck{analysis: a, state: state, stats: stats, appVersion: appVersion, record: message, at: at}
 	check.message(message.desc, record, "")
+}
+
+func recordError(err error) error {
+	if errors.Is(err, errTooDeep) {
+		return errTooDeep
+	}
+	return errNotJSON
+}
+
+func (a *analysis) unresolved(appVersion string, res resolution, at *Location) {
+	a.findings.add(findingKey{
+		kind:       KindUnresolvedVersion,
+		appVersion: appVersion,
+		revision:   res.revision,
+		keyPath:    a.harness.VersionKey(),
+		detail:     res.reason,
+	}, at, "")
 }
 
 func (a *analysis) unknownRecord(state *revisionState, appVersion string, record *node, at *Location) {
@@ -211,10 +233,10 @@ func (a *analysis) report(files int) *Report {
 		}
 	}
 	report := &Report{
-		Vendor:   a.harness.name(),
+		Vendor:   a.harness.Name(),
 		Files:    files,
 		Records:  a.records,
-		Findings: a.findings.findingsFor(a.harness.name()),
+		Findings: a.findings.findingsFor(a.harness.Name()),
 	}
 	if a.draft {
 		var b strings.Builder

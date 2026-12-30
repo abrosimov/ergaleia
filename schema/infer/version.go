@@ -110,17 +110,20 @@ const (
 	reasonBelowCatalogue   = "version below every catalogue entry"
 	reasonNotInCatalogue   = "no catalogue entry for the version"
 	reasonRevisionNotBuilt = "catalogue revision not built into this binary"
+	reasonNoStepMessage    = "catalogue entry names no step message"
 )
 
 type catalogueEntry struct {
 	version       version
 	revision      string
+	stepMessage   string
 	laterVersions bool
 }
 
 type resolution struct {
-	revision string
-	reason   string
+	revision    string
+	stepMessage string
+	reason      string
 }
 
 type resolver struct {
@@ -141,6 +144,7 @@ func newResolver(catalogue *schemacataloguev1.Catalogue, vendor string) (*resolv
 		r.entries = append(r.entries, catalogueEntry{
 			version:       v,
 			revision:      entry.GetSchemaRevision(),
+			stepMessage:   entry.GetStepMessage(),
 			laterVersions: entry.GetLaterVersions(),
 		})
 	}
@@ -178,7 +182,7 @@ func (r *resolver) lookup(appVersion string) resolution {
 	case best == nil:
 		return resolution{reason: reasonBelowCatalogue}
 	case best.laterVersions || best.version.compare(v) == 0:
-		return resolution{revision: best.revision}
+		return resolution{revision: best.revision, stepMessage: best.stepMessage}
 	default:
 		return resolution{reason: reasonNotInCatalogue}
 	}

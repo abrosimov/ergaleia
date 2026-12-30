@@ -1,0 +1,259 @@
+// Package agy reads the conversations of Antigravity (agy): SQLite databases named <cascade_id>.db whose steps
+// table holds each step as a binary protobuf message.
+package agy
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"sync"
+
+	// Registers the step messages of the Antigravity revisions in the schema catalogue.
+	_ "github.com/abrosimov/ergaleia-proto/ergaleia/third_party/antigravity/v1_6_4/third_party/gemini_coder/proto"
+	// Registers the pure-Go SQLite driver as "sqlite".
+	_ "modernc.org/sqlite"
+
+	schemacataloguev1 "github.com/abrosimov/ergaleia-proto/ergaleia/schemacatalogue/v1"
+
+	"github.com/abrosimov/ergaleia/harness"
+)
+
+const (
+	vendor     = "antigravity"
+	executable = "agy"
+	stepsQuery = "SELECT idx, step_format, step_payload FROM steps ORDER BY idx"
+	// The step_format of a step_payload that is a whole step message.
+	stepMessageFormat = 0
+	walSuffix         = "-wal"
+)
+
+var conversationFile *regexp.Regexp
+
+func init() {
+	conversationFile = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.db$`)
+}
+
+// Options configures the Antigravity harness.
+type Options struct {
+	// Version is the agy version that wrote the conversations, which record none. Without it the version is the
+	// one whose catalogue entry carries the SHA-256 of the agy executable found on PATH, if any.
+	Version string
+}
+
+type conversations struct {
+	version string
+	once    sync.Once
+	found   string
+	source  string
+}
+
+// New returns the harness for Antigravity conversations. It opens them read-only; a conversation with a
+// write-ahead log is read from a copy in a temporary directory, which is removed afterwards.
+func New(opts Options) harness.Harness {
+	return &conversations{version: opts.Version}
+}
+
+func (c *conversations) Name() string {
+	return vendor
+}
+
+func (c *conversations) Describe() string {
+	return "<cascade_id>.db conversations of Antigravity (agy)"
+}
+
+func (c *conversations) IsLog(fileName string) bool {
+	return conversationFile.MatchString(fileName)
+}
+
+func (c *conversations) VersionKey() string {
+	c.resolve()
+	return c.source
+}
+
+func (c *conversations) Versions(string) func(harness.Record) string {
+	return func(harness.Record) string {
+		c.resolve()
+		return c.found
+	}
+}
+
+func (c *conversations) resolve() {
+	c.once.Do(func() {
+		if c.version != "" {
+			c.found, c.source = c.version, "the given agy version"
+			return
+		}
+		c.found, c.source = installedVersion()
+	})
+}
+
+func installedVersion() (version, source string) {
+	path, err := exec.LookPath(executable)
+	if err != nil {
+		return "", "agy executable (not found on PATH)"
+	}
+	source = "sha256 of " + path
+	sum, err := fileSHA256(path)
+	if err != nil {
+		return "", fmt.Sprintf("%s (%v)", source, err)
+	}
+	catalogue, err := schemacataloguev1.Load()
+	if err != nil {
+		return "", fmt.Sprintf("%s (%v)", source, err)
+	}
+	for _, entry := range catalogue.GetEntries() {
+		if entry.GetVendor() == vendor && entry.GetSourceSha256() == sum {
+			return entry.GetAppVersion(), source
+		}
+	}
+	return "", source + " (in no catalogue entry)"
+}
+
+func fileSHA256(path string) (sum string, err error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", fmt.Errorf("hashing the agy executable: %w", err)
+	}
+	defer func() {
+		if closeErr := f.Close(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("closing the agy executable: %w", closeErr))
+		}
+	}()
+	hash := sha256.New()
+	if _, err := io.Copy(hash, f); err != nil {
+		return "", fmt.Errorf("hashing %s: %w", path, err)
+	}
+	return hex.EncodeToString(hash.Sum(nil)), nil
+}
+
+func (c *conversations) ReadLog(ctx context.Context, path string, visit func(harness.Record) error) (err error) {
+	db, closeDB, err := open(path)
+	if err != nil {
+		return fmt.Errorf("opening the conversation %s: %w", path, err)
+	}
+	defer func() {
+		if closeErr := closeDB(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("closing the conversation %s: %w", path, closeErr))
+		}
+	}()
+	rows, err := db.QueryContext(ctx, stepsQuery)
+	if err != nil {
+		return fmt.Errorf("reading the steps of %s: %w", path, err)
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("closing the steps of %s: %w", path, closeErr))
+		}
+	}()
+	for rows.Next() {
+		var idx, format int64
+		var payload []byte
+		if err := rows.Scan(&idx, &format, &payload); err != nil {
+			return fmt.Errorf("reading a step of %s: %w", path, err)
+		}
+		record := harness.Record{Line: int(idx) + 1}
+		switch {
+		case format != stepMessageFormat:
+			record.Err = fmt.Errorf("step_format %d is not a step message", format)
+		case payload == nil:
+			record.Proto = []byte{}
+		default:
+			record.Proto = payload
+		}
+		if err := visit(record); err != nil {
+			return err
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("reading the steps of %s: %w", path, err)
+	}
+	return nil
+}
+
+// Applying a write-ahead log needs write access, so a conversation with one is read from a copy. The log lies beside
+// the database agy wrote, not beside a link to it.
+func open(link string) (*sql.DB, func() error, error) {
+	path, err := filepath.EvalSymlinks(link)
+	if err != nil {
+		return nil, nil, fmt.Errorf("resolving %s: %w", link, err)
+	}
+	_, err = os.Stat(path + walSuffix)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		db, err := openURI(path, "mode=ro&immutable=1")
+		if err != nil {
+			return nil, nil, err
+		}
+		return db, db.Close, nil
+	case err != nil:
+		return nil, nil, fmt.Errorf("looking for the write-ahead log: %w", err)
+	}
+	dir, err := os.MkdirTemp("", "ergaleia-agy-")
+	if err != nil {
+		return nil, nil, fmt.Errorf("making a directory for the copy: %w", err)
+	}
+	removeDir := func() error {
+		if err := os.RemoveAll(dir); err != nil {
+			return fmt.Errorf("removing the copy: %w", err)
+		}
+		return nil
+	}
+	copied := filepath.Join(dir, filepath.Base(path))
+	if err := copyFile(path, copied); err != nil {
+		return nil, nil, errors.Join(err, removeDir())
+	}
+	if err := copyFile(path+walSuffix, copied+walSuffix); err != nil {
+		return nil, nil, errors.Join(err, removeDir())
+	}
+	db, err := openURI(copied, "")
+	if err != nil {
+		return nil, nil, errors.Join(err, removeDir())
+	}
+	return db, func() error { return errors.Join(db.Close(), removeDir()) }, nil
+}
+
+func openURI(path, query string) (*sql.DB, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return nil, fmt.Errorf("resolving %s: %w", path, err)
+	}
+	uri := url.URL{Scheme: "file", Path: filepath.ToSlash(abs), RawQuery: query}
+	db, err := sql.Open("sqlite", uri.String())
+	if err != nil {
+		return nil, fmt.Errorf("opening %s: %w", path, err)
+	}
+	return db, nil
+}
+
+func copyFile(from, to string) (err error) {
+	src, err := os.Open(from)
+	if err != nil {
+		return fmt.Errorf("copying %s: %w", from, err)
+	}
+	defer func() {
+		if closeErr := src.Close(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("closing %s: %w", from, closeErr))
+		}
+	}()
+	dst, err := os.OpenFile(to, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return fmt.Errorf("copying %s: %w", from, err)
+	}
+	if _, err := io.Copy(dst, src); err != nil {
+		return errors.Join(fmt.Errorf("copying %s: %w", from, err), dst.Close())
+	}
+	if err := dst.Close(); err != nil {
+		return fmt.Errorf("copying %s: %w", from, err)
+	}
+	return nil
+}

@@ -15,9 +15,11 @@ type Kind string
 
 const (
 	KindInvalidJSON         Kind = "invalid_json"
+	KindUndecodable         Kind = "undecodable"
 	KindUnresolvedVersion   Kind = "unresolved_version"
 	KindUnknownRecordType   Kind = "unknown_record_type"
 	KindNewKey              Kind = "new_key"
+	KindUnknownField        Kind = "unknown_field"
 	KindTypeMismatch        Kind = "type_mismatch"
 	KindRecordTypeNeverSeen Kind = "record_type_never_seen"
 	KindFieldNeverSeen      Kind = "field_never_seen"
@@ -30,9 +32,11 @@ const (
 
 var kindOrder = []Kind{
 	KindInvalidJSON,
+	KindUndecodable,
 	KindUnresolvedVersion,
 	KindUnknownRecordType,
 	KindNewKey,
+	KindUnknownField,
 	KindTypeMismatch,
 	KindRecordTypeNeverSeen,
 	KindFieldNeverSeen,

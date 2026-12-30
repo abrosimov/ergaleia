@@ -82,16 +82,22 @@ vendor schema published in [`ergaleia-proto`](https://github.com/abrosimov/ergal
 drafts the proto for what is new. It only reads the logs.
 
 ```
-ergaleia schema infer [--json] [--draft] <claude|codex> <path>...
+ergaleia schema infer [--json] [--draft] [--agy-version <version>] <antigravity|claude|codex> <path>...
 ```
 
 Each path is a log file, or a directory searched at any depth for files named as the vendor's
 logs: `<uuid>.jsonl` and `agent-*.jsonl` for Claude Code (`~/.claude/projects`), so
-`workflows/*/journal.jsonl` is not read, and `rollout-*.jsonl` for Codex (`$CODEX_HOME/sessions`).
-A directory named through a symbolic link is searched. In a directory, a log that is a symbolic
-link is read through it, and skipped when its target does not exist; a named path that does not
-exist is an error. A file reached more than once, through a directory or by name, is read once.
-Flags come before the vendor.
+`workflows/*/journal.jsonl` is not read, `rollout-*.jsonl` for Codex (`$CODEX_HOME/sessions`),
+and `<cascade_id>.db` for Antigravity (`~/.gemini/antigravity-cli/conversations`), so
+`conversation_summaries.db` is not read. A directory named through a symbolic link is searched.
+In a directory, a log that is a symbolic link is read through it, and skipped when its target
+does not exist; a named path that does not exist is an error. A file reached more than once,
+through a directory or by name, is read once. Flags come before the vendor.
+
+An Antigravity conversation is a SQLite database, opened read-only; each row of its `steps` table
+is one record, numbered by its `idx` plus one. A conversation with a write-ahead log
+(`<cascade_id>.db-wal`) is read from a copy of the database and its log in a temporary directory,
+removed afterwards, because applying the log needs write access.
 
 Each record is matched to a schema revision through the schema catalogue: the vendor's entry with
 the greatest application version not above the record's, provided that entry reads later
@@ -101,21 +107,31 @@ without one takes the last version seen earlier in its file, or else the first o
 Within the revision, the record's message is the one whose `record` discriminators the record
 satisfies.
 
+An Antigravity conversation records no version. Every record takes the one `--agy-version` names,
+or else the version of the catalogue entry that carries the SHA-256 of the `agy` executable found
+on `PATH`; when neither gives one, every record is an `unresolved version`, and its key path says
+what was hashed and why it matched nothing. A Homebrew install puts a wrapper script on `PATH`,
+whose hash matches no entry, so name the version there. Each step decodes as the entry's step
+message.
+
 | Finding | Meaning | Drift |
 |---|---|---|
 | `invalid json` | A line is not JSON, not a JSON object, or nested deeper than 10000 levels | yes |
+| `undecodable` | An Antigravity step that does not decode as the step message, or whose `step_format` says it is not one | yes |
 | `unresolved version` | The record has no version, or the catalogue has no revision for it | yes |
 | `unknown record type` | No message's discriminators match; named by the values at the discriminator keys, e.g. `type=event_msg,payload.type=foo`, or `(none)` without a type | yes |
 | `new key` | An object key that no field has as its JSON name; `google.protobuf.Struct`, `ListValue` and `Value` fields are not looked into | yes |
+| `unknown field` | A field number in an Antigravity step that its message does not declare, at any depth; the key path ends in the number, the message column names the message it appeared in, and the observed column its wire types | yes |
 | `type mismatch` | A JSON value the field would not decode from as proto-JSON, such as a boolean for a number or an integer out of the field's range; a null field value is always accepted | yes |
 | `record type never seen` | A message no record matched | no |
 | `field never seen` | A field no record of its type carried | no |
 
 Findings are aggregated, not listed per line: each row counts the records with the same finding
 for one application version, revision, record type and key path, and names the first `file:line`
-where it occurred. Key paths join object keys with `.`, with `[]` for the elements of a list and
-`{}` for the values of a map. The report holds key paths, JSON types and discriminator values,
-never other record content. `--json` prints the same report as JSON.
+where it occurred. Key paths join object keys, or the proto field names of an Antigravity step,
+with `.`, with `[]` for the elements of a list and `{}` for the values of a map. The report holds
+key paths, JSON types, wire types and discriminator values, never other record content. `--json`
+prints the same report as JSON.
 
 `--draft` adds, after the report, a draft message for each unknown record type, with its `record`
 option and fields inferred from the records (`string`, `bool`, `int64`, `double`, nested messages
@@ -123,6 +139,11 @@ for objects, repeated fields for arrays, `google.protobuf.Value` where the type 
 `google.protobuf.Struct` for nested objects whose keys look like ids rather than names), and for
 each message with new keys the field lines to append, numbered after its highest field number.
 A top-level key that is not a field name, or that comes after the first 256 fields, is left out
-of the draft message and named, with the reason, in a `// not drafted` comment inside it.
+of the draft message and named, with the reason, in a `// not drafted` comment inside it. Drafts
+are built from JSON logs only: for Antigravity, `--draft` adds nothing.
+
+The harnesses are a public API: `github.com/abrosimov/ergaleia/harness` defines the `Harness`
+interface and its `Record`, `harness/claude`, `harness/codex` and `harness/agy` build one each, and
+`schema/infer.Run` takes any `Harness`, so code outside the CLI can add its own.
 
 Exit status is 0 without drift, 1 when there is drift, and 2 on a usage or I/O error.

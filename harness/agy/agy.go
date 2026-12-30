@@ -43,24 +43,18 @@ func init() {
 	conversationFile = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.db$`)
 }
 
-// Options configures the Antigravity harness.
-type Options struct {
-	// Version is the agy version that wrote the conversations, which record none. Without it the version is the
-	// one whose catalogue entry carries the SHA-256 of the agy executable found on PATH, if any.
-	Version string
-}
-
 type conversations struct {
-	version string
-	once    sync.Once
-	found   string
-	source  string
+	once   sync.Once
+	found  string
+	source string
 }
 
-// New returns the harness for Antigravity conversations. It opens them read-only; a conversation with a
-// write-ahead log is read from a copy in a temporary directory, which is removed afterwards.
-func New(opts Options) harness.Harness {
-	return &conversations{version: opts.Version}
+// New returns the harness for Antigravity conversations, which record no version: every record takes the version
+// of the catalogue entry that carries the SHA-256 of the agy executable found on PATH, if any. It opens them
+// read-only; a conversation with a write-ahead log is read from a copy in a temporary directory, which is removed
+// afterwards.
+func New() harness.Harness {
+	return &conversations{}
 }
 
 func (c *conversations) Name() string {
@@ -89,10 +83,6 @@ func (c *conversations) Versions(string) func(harness.Record) string {
 
 func (c *conversations) resolve() {
 	c.once.Do(func() {
-		if c.version != "" {
-			c.found, c.source = c.version, "the given agy version"
-			return
-		}
 		c.found, c.source = installedVersion()
 	})
 }

@@ -82,7 +82,7 @@ vendor schema published in [`ergaleia-proto`](https://github.com/abrosimov/ergal
 drafts the proto for what is new. It only reads the logs.
 
 ```
-ergaleia schema infer [--json] [--draft] [--agy-version <version>] <antigravity|claude|codex> <path>...
+ergaleia schema infer [--json] [--draft] [--assume-harness-version <version>] <antigravity|claude|codex> <path>...
 ```
 
 Each path is a log file, or a directory searched at any depth for files named as the vendor's
@@ -107,12 +107,15 @@ without one takes the last version seen earlier in its file, or else the first o
 Within the revision, the record's message is the one whose `record` discriminators the record
 satisfies.
 
-An Antigravity conversation records no version. Every record takes the one `--agy-version` names,
-or else the version of the catalogue entry that carries the SHA-256 of the `agy` executable found
-on `PATH`; when neither gives one, every record is an `unresolved version`, and its key path says
-what was hashed and why it matched nothing. A Homebrew install puts a wrapper script on `PATH`,
-whose hash matches no entry, so name the version there. Each step decodes as the entry's step
-message.
+An Antigravity conversation records no version. Every record takes the version of the catalogue
+entry that carries the SHA-256 of the `agy` executable found on `PATH`; when none does, every
+record is an `unresolved version`, and its key path says what was hashed and why it matched
+nothing. A Homebrew install puts a wrapper script on `PATH`, whose hash matches no entry, so
+assume the version there. Each step decodes as the entry's step message.
+
+`--assume-harness-version` names the version that wrote the logs, for every vendor: each record
+is resolved as that version, whatever version the record carries and however its vendor would
+find one. An `unresolved version` then has the key path `the assumed harness version`.
 
 | Finding | Meaning | Drift |
 |---|---|---|

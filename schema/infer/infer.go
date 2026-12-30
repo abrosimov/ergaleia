@@ -14,13 +14,18 @@ import (
 	"github.com/abrosimov/ergaleia/harness"
 )
 
-const noRecordType = "(none)"
+const (
+	noRecordType          = "(none)"
+	assumedVersionKeyPath = "the assumed harness version"
+)
 
 var errNotJSON = errors.New("not valid JSON")
 
 type Options struct {
 	Paths []string
 	Draft bool
+	// AssumeHarnessVersion, when set, is the version of every record, whatever the record or its harness says.
+	AssumeHarnessVersion string
 }
 
 func Run(ctx context.Context, h harness.Harness, opts Options) (*Report, error) {
@@ -37,12 +42,13 @@ func Run(ctx context.Context, h harness.Harness, opts Options) (*Report, error) 
 		return nil, err
 	}
 	a := &analysis{
-		harness:   h,
-		resolver:  res,
-		draft:     opts.Draft,
-		findings:  newAggregator(),
-		revisions: map[string]*revisionState{},
-		steps:     map[string]protoreflect.MessageType{},
+		harness:        h,
+		resolver:       res,
+		draft:          opts.Draft,
+		assumedVersion: opts.AssumeHarnessVersion,
+		findings:       newAggregator(),
+		revisions:      map[string]*revisionState{},
+		steps:          map[string]protoreflect.MessageType{},
 	}
 	for _, file := range files {
 		if err := ctx.Err(); err != nil {
@@ -93,13 +99,14 @@ func (s *revisionState) observeNewKey(desc protoreflect.MessageDescriptor, key s
 }
 
 type analysis struct {
-	harness   harness.Harness
-	resolver  *resolver
-	draft     bool
-	findings  *aggregator
-	revisions map[string]*revisionState
-	steps     map[string]protoreflect.MessageType
-	records   int
+	harness        harness.Harness
+	resolver       *resolver
+	draft          bool
+	assumedVersion string
+	findings       *aggregator
+	revisions      map[string]*revisionState
+	steps          map[string]protoreflect.MessageType
+	records        int
 }
 
 func (a *analysis) revisionState(name string) *revisionState {
@@ -120,7 +127,7 @@ func (a *analysis) revisionState(name string) *revisionState {
 }
 
 func (a *analysis) scanFile(ctx context.Context, path string) error {
-	versionOf := a.harness.Versions(path)
+	versionOf := a.versions(path)
 	return a.harness.ReadLog(ctx, path, func(record harness.Record) error {
 		a.analyseRecord(path, versionOf, record)
 		return nil
@@ -181,12 +188,26 @@ func recordError(err error) error {
 	return errNotJSON
 }
 
+func (a *analysis) versions(path string) func(harness.Record) string {
+	if a.assumedVersion != "" {
+		return func(harness.Record) string { return a.assumedVersion }
+	}
+	return a.harness.Versions(path)
+}
+
+func (a *analysis) versionKey() string {
+	if a.assumedVersion != "" {
+		return assumedVersionKeyPath
+	}
+	return a.harness.VersionKey()
+}
+
 func (a *analysis) unresolved(appVersion string, res resolution, at *Location) {
 	a.findings.add(findingKey{
 		kind:       KindUnresolvedVersion,
 		appVersion: appVersion,
 		revision:   res.revision,
-		keyPath:    a.harness.VersionKey(),
+		keyPath:    a.versionKey(),
 		detail:     res.reason,
 	}, at, "")
 }

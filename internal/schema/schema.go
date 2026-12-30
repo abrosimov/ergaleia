@@ -29,11 +29,12 @@ Commands:
   infer   compare vendor session logs with the published vendor schema
 
 `
-	inferUsage = `Usage: ergaleia schema infer [--json] [--draft] [--agy-version <version>] <%s> <path>...
+	inferUsage = `Usage: ergaleia schema infer [--json] [--draft] [--assume-harness-version <version>] <%s> <path>...
 
 Reads vendor session logs and reports where they depart from the vendor schema
 released in github.com/abrosimov/ergaleia-proto. Each path is a log file, or a
-directory searched for the vendor's logs. Logs are only read.
+directory searched for the vendor's logs. Logs are only read. Flags come before
+the vendor.
 
 Vendors and the logs they read:
 %s
@@ -43,8 +44,8 @@ Flags:
 `
 )
 
-func harnesses(agyVersion string) []harness.Harness {
-	return []harness.Harness{agy.New(agy.Options{Version: agyVersion}), claude.New(), codex.New()}
+func harnesses() []harness.Harness {
+	return []harness.Harness{agy.New(), claude.New(), codex.New()}
 }
 
 func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
@@ -67,7 +68,7 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 }
 
 func runInfer(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	listed := sortedByName(harnesses(""))
+	listed := sortedByName(harnesses())
 	vendors := make([]string, 0, len(listed))
 	for _, h := range listed {
 		vendors = append(vendors, h.Name())
@@ -80,16 +81,17 @@ func runInfer(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	}
 	asJSON := flags.Bool("json", false, "print the report as JSON")
 	draft := flags.Bool("draft", false, "also print draft proto for unknown record types and new keys of JSON logs")
-	agyVersion := flags.String("agy-version", "",
-		"the agy `version` that wrote the antigravity conversations (default: the version whose catalogue "+
-			"entry carries the SHA-256 of the agy executable on PATH)")
+	assumedVersion := flags.String("assume-harness-version", "",
+		"resolve every record as written by this harness `version` (default: the version the harness finds: "+
+			"version in claude, payload.cli_version in codex, the catalogue entry carrying the SHA-256 of the "+
+			"agy executable on PATH in antigravity)")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return exitOK
 		}
 		return exitUsage
 	}
-	h, found := vendorNamed(harnesses(*agyVersion), flags.Arg(0))
+	h, found := vendorNamed(listed, flags.Arg(0))
 	if flags.NArg() < 2 || !found {
 		_, _ = fmt.Fprintf(stderr, "ergaleia schema infer: want a vendor (%s) and at least one path, got %q\n\n",
 			strings.Join(vendors, ", "), flags.Args())
@@ -97,7 +99,11 @@ func runInfer(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		return exitUsage
 	}
 
-	report, err := infer.Run(ctx, h, infer.Options{Paths: flags.Args()[1:], Draft: *draft})
+	report, err := infer.Run(ctx, h, infer.Options{
+		Paths:                flags.Args()[1:],
+		Draft:                *draft,
+		AssumeHarnessVersion: *assumedVersion,
+	})
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "ergaleia schema infer: %v\n", err)
 		return exitIOError

@@ -39,9 +39,10 @@ type Options struct {
 	// searched at any depth for the files the harness's IsLog accepts. A directory named through a symbolic link
 	// is searched at its target. Within a directory, a log that is a symbolic link is read through it, and skipped
 	// when its target does not exist. A log found in a directory is read at the path the search visited and named,
-	// in the report, by the directory's path as given joined with the log's path below it. A file reached more than
-	// once, by name or through a directory, is read once, under the first name it was reached by. A path that does
-	// not exist is an error.
+	// in the report, by the lexically cleaned join of the directory's path as given and the log's path below it;
+	// after a ".." that follows a symbolic link, that name may point at another file or at none. A file reached more
+	// than once, by name or through a directory, is read once, under the first name it was reached by. A path that
+	// does not exist is an error.
 	Paths []string
 	// Draft adds to the report draft proto for the unknown record types and new keys of JSON records; binary
 	// records add nothing to it.

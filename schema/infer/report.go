@@ -80,7 +80,9 @@ func compareDriftFirst(a, b Kind) int {
 
 // Location is a record of a log.
 type Location struct {
-	// File is the log as it was reached: a path of [Options.Paths], or a path under a directory of it.
+	// File is the log as it was reached: a path of [Options.Paths], or for a log found in a directory of it, the
+	// lexically cleaned join of that directory and the log's path below it. After a ".." that follows a symbolic
+	// link, File may name another file or none; the log read is the one the search visited.
 	File string `json:"file"`
 	// Line is the record's position in its log, as [harness.Record.Line] gives it: among the log's metadata
 	// records for a metadata record, otherwise among its other records.

@@ -48,12 +48,14 @@ type Harness interface {
 	// IsLog reports whether a file of this name, met while searching a directory, is one of the vendor's logs.
 	IsLog(fileName string) bool
 	// ReadLog visits the records of the log at path in order. It stops at the first error visit returns and
-	// returns it, and stops with an error wrapping ctx's error once ctx is done.
+	// returns it, and stops with an error wrapping ctx's error once ctx is done. The path is where the search found
+	// the log, which may differ from the name the report gives it.
 	ReadLog(ctx context.Context, path string, visit func(Record) error) error
 	// VersionKey names where the application version of a record is read from, for findings of a version not
 	// found. It may do the work of finding the version, so it is not for usage text.
 	VersionKey() string
 	// Versions returns the function that gives the application version of each record of the log at path,
-	// called with the records in the order ReadLog visits them; an empty version is one not found.
+	// called with the records in the order ReadLog visits them; an empty version is one not found. The path is where
+	// the search found the log, which may differ from the name the report gives it.
 	Versions(path string) func(Record) string
 }

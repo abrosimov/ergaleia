@@ -1,6 +1,7 @@
 package infer
 
 import (
+	"bytes"
 	"fmt"
 	"strconv"
 	"strings"
@@ -16,7 +17,6 @@ import (
 const (
 	anyTypeURLField protoreflect.Name = "type_url"
 	anyValueField   protoreflect.Name = "value"
-	mapValueNumber  protowire.Number  = 2
 )
 
 func (a *analysis) analyseProto(path, appVersion string, logged harness.Record, at *Location) {
@@ -57,7 +57,7 @@ func (a *analysis) analyseProto(path, appVersion string, logged harness.Record, 
 		typePrefix: revisionTypePrefix(a.harness.Name(), res.revision),
 		at:         at,
 	}
-	check.message(record, "")
+	check.message(record, logged.Proto, "")
 }
 
 func (a *analysis) messageType(name string) protoreflect.MessageType {
@@ -81,17 +81,58 @@ type protoCheck struct {
 	reported   map[findingKey]bool
 }
 
-func (c *protoCheck) message(m protoreflect.Message, path string) {
+func (c *protoCheck) message(m protoreflect.Message, raw []byte, path string) {
 	c.unknownFields(m, path)
 	desc := m.Descriptor()
 	if desc.FullName() == anyMessage {
 		c.anyPayload(m, path)
 		return
 	}
+	encoded := messageEncodings(desc, raw)
 	m.Range(func(field protoreflect.FieldDescriptor, value protoreflect.Value) bool {
-		c.field(desc, field, value, joinPath(path, fieldName(field)))
+		c.field(desc, field, value, encoded[field.Number()], joinPath(path, fieldName(field)))
 		return true
 	})
+}
+
+// messageEncodings gives, by field number, the encoding of each occurrence of a field that decodes as a message:
+// one per element of a list, and the occurrences of a singular field, which decoding merges.
+func messageEncodings(desc protoreflect.MessageDescriptor, raw []byte) map[protowire.Number][][]byte {
+	var encoded map[protowire.Number][][]byte
+	for len(raw) > 0 {
+		number, wireType, tagSize := protowire.ConsumeTag(raw)
+		if tagSize < 0 {
+			return encoded
+		}
+		valueSize := protowire.ConsumeFieldValue(number, wireType, raw[tagSize:])
+		if valueSize < 0 {
+			return encoded
+		}
+		value := raw[tagSize : tagSize+valueSize]
+		raw = raw[tagSize+valueSize:]
+		field := desc.Fields().ByNumber(number)
+		if field != nil && (field.Message() == nil || !acceptsWireType(field, wireType)) {
+			continue
+		}
+		var payload []byte
+		var n int
+		switch wireType {
+		case protowire.BytesType:
+			payload, n = protowire.ConsumeBytes(value)
+		case protowire.StartGroupType:
+			payload, n = protowire.ConsumeGroup(number, value)
+		default:
+			continue
+		}
+		if n < 0 {
+			return encoded
+		}
+		if encoded == nil {
+			encoded = map[protowire.Number][][]byte{}
+		}
+		encoded[number] = append(encoded[number], payload)
+	}
+	return encoded
 }
 
 // Decoding keeps a declared field whose wire type its kind does not accept with the unknown fields.
@@ -106,99 +147,16 @@ func (c *protoCheck) unknownFields(m protoreflect.Message, path string) {
 		if valueSize < 0 {
 			return
 		}
-		value := unknown[tagSize : tagSize+valueSize]
 		unknown = unknown[tagSize+valueSize:]
 		field := desc.Fields().ByNumber(number)
 		switch {
 		case field == nil:
 			c.finding(KindUnknownField, desc, joinPath(path, strconv.Itoa(int(number))), "", wireTypeName(wireType))
-		case c.reportedClosedEnum(desc, field, wireType, value, joinPath(path, fieldName(field))):
 		case !acceptsWireType(field, wireType):
 			c.finding(KindTypeMismatch, desc, joinPath(path, fieldName(field)), describeField(field), wireTypeName(wireType))
 		default:
 			c.finding(KindUnknownField, desc, joinPath(path, strconv.Itoa(int(number))), "", wireTypeName(wireType))
 		}
-	}
-}
-
-// A decoder with closed enum semantics keeps an undeclared value with the unknown fields under the field's number,
-// and for a map the whole entry. Go's decoder treats every enum as open and keeps such a value in its field instead.
-func (c *protoCheck) reportedClosedEnum(holder protoreflect.MessageDescriptor, field protoreflect.FieldDescriptor,
-	wireType protowire.Type, value []byte, path string,
-) bool {
-	element, repeated := field, field.IsList()
-	switch {
-	case field.IsMap():
-		element, path = field.MapValue(), path+mapMarker
-		if element.Enum() == nil || wireType != protowire.BytesType {
-			return false
-		}
-		entry, n := protowire.ConsumeBytes(value)
-		if n < 0 {
-			return false
-		}
-		value, wireType = mapEntryValue(entry)
-	case repeated:
-		path += listMarker
-	}
-	if element.Enum() == nil {
-		return false
-	}
-	numbers, ok := enumNumbers(wireType, value, repeated)
-	if !ok {
-		return false
-	}
-	for _, number := range numbers {
-		c.enumValue(holder, element.Enum(), number, path)
-	}
-	return true
-}
-
-func mapEntryValue(entry []byte) ([]byte, protowire.Type) {
-	var value []byte
-	var valueType protowire.Type
-	for len(entry) > 0 {
-		number, wireType, tagSize := protowire.ConsumeTag(entry)
-		if tagSize < 0 {
-			return nil, 0
-		}
-		size := protowire.ConsumeFieldValue(number, wireType, entry[tagSize:])
-		if size < 0 {
-			return nil, 0
-		}
-		if number == mapValueNumber {
-			value, valueType = entry[tagSize:tagSize+size], wireType
-		}
-		entry = entry[tagSize+size:]
-	}
-	return value, valueType
-}
-
-func enumNumbers(wireType protowire.Type, value []byte, packable bool) ([]protoreflect.EnumNumber, bool) {
-	switch {
-	case wireType == protowire.VarintType:
-		v, n := protowire.ConsumeVarint(value)
-		if n < 0 {
-			return nil, false
-		}
-		return []protoreflect.EnumNumber{protoreflect.EnumNumber(int32(v))}, true
-	case wireType == protowire.BytesType && packable:
-		packed, n := protowire.ConsumeBytes(value)
-		if n < 0 {
-			return nil, false
-		}
-		var numbers []protoreflect.EnumNumber
-		for len(packed) > 0 {
-			v, size := protowire.ConsumeVarint(packed)
-			if size < 0 {
-				return nil, false
-			}
-			numbers = append(numbers, protoreflect.EnumNumber(int32(v)))
-			packed = packed[size:]
-		}
-		return numbers, true
-	default:
-		return nil, false
 	}
 }
 
@@ -219,7 +177,7 @@ func (c *protoCheck) anyPayload(m protoreflect.Message, path string) {
 		c.finding(KindUndecodable, payload.Descriptor(), path, err.Error(), "")
 		return
 	}
-	c.message(payload, path)
+	c.message(payload, value, path)
 }
 
 func (c *protoCheck) payloadType(typeURL string) (protoreflect.MessageType, error) {
@@ -231,33 +189,88 @@ func (c *protoCheck) payloadType(typeURL string) (protoreflect.MessageType, erro
 }
 
 func (c *protoCheck) field(holder protoreflect.MessageDescriptor, field protoreflect.FieldDescriptor,
-	value protoreflect.Value, path string,
+	value protoreflect.Value, encoded [][]byte, path string,
 ) {
 	switch {
 	case field.IsMap():
-		element := field.MapValue()
-		value.Map().Range(func(_ protoreflect.MapKey, v protoreflect.Value) bool {
-			c.element(holder, element, v, path+mapMarker)
-			return true
-		})
+		for _, entry := range encoded {
+			c.mapEntry(holder, field, value.Map(), entry, path+mapMarker)
+		}
 	case field.IsList():
 		list := value.List()
 		for i := range list.Len() {
-			c.element(holder, field, list.Get(i), path+listMarker)
+			var raw []byte
+			if i < len(encoded) {
+				raw = encoded[i]
+			}
+			c.element(holder, field, list.Get(i), raw, path+listMarker)
 		}
 	default:
-		c.element(holder, field, value, path)
+		c.element(holder, field, value, bytes.Join(encoded, nil), path)
 	}
 }
 
 func (c *protoCheck) element(holder protoreflect.MessageDescriptor, field protoreflect.FieldDescriptor,
-	value protoreflect.Value, path string,
+	value protoreflect.Value, raw []byte, path string,
 ) {
 	switch {
 	case field.Message() != nil:
-		c.message(value.Message(), path)
+		c.message(value.Message(), raw, path)
 	case field.Enum() != nil:
 		c.enumValue(holder, field.Enum(), value.Enum(), path)
+	}
+}
+
+// Go's map decoder skips an entry's key or value of a wire type its field does not accept, and any other field of
+// the entry, without keeping them with the unknown fields, so each entry is checked as it is encoded.
+func (c *protoCheck) mapEntry(holder protoreflect.MessageDescriptor, field protoreflect.FieldDescriptor,
+	entries protoreflect.Map, entry []byte, path string,
+) {
+	declared := field.Message().Fields()
+	for len(entry) > 0 {
+		number, wireType, tagSize := protowire.ConsumeTag(entry)
+		if tagSize < 0 {
+			return
+		}
+		valueSize := protowire.ConsumeFieldValue(number, wireType, entry[tagSize:])
+		if valueSize < 0 {
+			return
+		}
+		value := entry[tagSize : tagSize+valueSize]
+		entry = entry[tagSize+valueSize:]
+		entryField := declared.ByNumber(number)
+		switch {
+		case entryField == nil:
+			c.finding(KindUnknownField, holder, joinPath(path, strconv.Itoa(int(number))), "", wireTypeName(wireType))
+		case !acceptsWireType(entryField, wireType):
+			c.finding(KindTypeMismatch, holder, path, describeField(entryField), wireTypeName(wireType))
+		case entryField.Number() == field.MapValue().Number():
+			c.mapValue(holder, entryField, entries, value, path)
+		}
+	}
+}
+
+func (c *protoCheck) mapValue(holder protoreflect.MessageDescriptor, field protoreflect.FieldDescriptor,
+	entries protoreflect.Map, value []byte, path string,
+) {
+	switch {
+	case field.Message() != nil:
+		raw, n := protowire.ConsumeBytes(value)
+		if n < 0 {
+			return
+		}
+		decoded := entries.NewValue().Message()
+		if err := proto.Unmarshal(raw, decoded.Interface()); err != nil {
+			c.finding(KindUndecodable, decoded.Descriptor(), path, err.Error(), "")
+			return
+		}
+		c.message(decoded, raw, path)
+	case field.Enum() != nil:
+		number, n := protowire.ConsumeVarint(value)
+		if n < 0 {
+			return
+		}
+		c.enumValue(holder, field.Enum(), protoreflect.EnumNumber(int32(number)), path)
 	}
 }
 

@@ -9,7 +9,10 @@ import (
 
 	"github.com/stretchr/testify/suite"
 
-	"github.com/abrosimov/ergaleia/internal/schema/infer"
+	"github.com/abrosimov/ergaleia/harness"
+	claudeharness "github.com/abrosimov/ergaleia/harness/claude"
+	codexharness "github.com/abrosimov/ergaleia/harness/codex"
+	"github.com/abrosimov/ergaleia/schema/infer"
 )
 
 const (
@@ -24,6 +27,18 @@ const (
 type InferTestSuite struct {
 	suite.Suite
 	dir string
+}
+
+func (s *InferTestSuite) harnessFor(vendor string) harness.Harness {
+	switch vendor {
+	case claude:
+		return claudeharness.New()
+	case codex:
+		return codexharness.New()
+	default:
+		s.Require().Failf("no harness", "vendor %q", vendor)
+		return nil
+	}
 }
 
 func (s *InferTestSuite) SetupTest() {
@@ -46,13 +61,13 @@ func (s *InferTestSuite) writeRaw(rel, content string) string {
 }
 
 func (s *InferTestSuite) run(vendor string, paths ...string) *infer.Report {
-	report, err := infer.Run(s.T().Context(), infer.Options{Vendor: vendor, Paths: paths})
+	report, err := infer.Run(s.T().Context(), s.harnessFor(vendor), infer.Options{Paths: paths})
 	s.Require().NoError(err)
 	return report
 }
 
 func (s *InferTestSuite) runDraft(vendor string, paths ...string) *infer.Report {
-	report, err := infer.Run(s.T().Context(), infer.Options{Vendor: vendor, Paths: paths, Draft: true})
+	report, err := infer.Run(s.T().Context(), s.harnessFor(vendor), infer.Options{Paths: paths, Draft: true})
 	s.Require().NoError(err)
 	return report
 }

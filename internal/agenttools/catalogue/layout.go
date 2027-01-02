@@ -15,9 +15,13 @@ const (
 )
 
 var (
-	namePattern  = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
+	namePattern  *regexp.Regexp
 	topLevelFile = map[string]bool{IndexFile: true, "README.md": true}
 )
+
+func init() {
+	namePattern = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
+}
 
 type toolDir struct {
 	rel   string

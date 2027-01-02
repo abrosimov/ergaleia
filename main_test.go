@@ -2,6 +2,7 @@ package main_test
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
 	"os"
 	"os/exec"
@@ -10,9 +11,13 @@ import (
 
 	"github.com/stretchr/testify/suite"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/encoding/protowire"
+
+	// Registers the pure-Go SQLite driver as "sqlite".
+	_ "modernc.org/sqlite"
 
 	agenttoolsv1 "github.com/abrosimov/ergaleia/gen/ergaleia/agenttools/v1"
-	"github.com/abrosimov/ergaleia/internal/schema/infer"
+	"github.com/abrosimov/ergaleia/schema/infer"
 )
 
 const (
@@ -27,6 +32,10 @@ const (
 	sessionLog       = "11111111-2222-3333-4444-555555555555.jsonl"
 	claudeConforming = `{"type":"user","version":"2.1.351"}`
 	claudeDrifting   = `{"type":"user","version":"2.1.351","fooBar":1}`
+
+	conversationLog = "0a1b2c3d-4e5f-6789-abcd-ef0123456789.db"
+	agyVersion      = "1.6.4"
+	assumeFlag      = "--assume-harness-version"
 )
 
 type MainTestSuite struct {
@@ -96,6 +105,21 @@ func (s *MainTestSuite) writeFile(rel, content string) {
 	full := filepath.Join(s.root, filepath.FromSlash(rel))
 	s.Require().NoError(os.MkdirAll(filepath.Dir(full), 0o755))
 	s.Require().NoError(os.WriteFile(full, []byte(content), 0o644))
+}
+
+func (s *MainTestSuite) writeConversation(rel string, payloads ...[]byte) {
+	full := filepath.Join(s.root, filepath.FromSlash(rel))
+	s.Require().NoError(os.MkdirAll(filepath.Dir(full), 0o755))
+	db, err := sql.Open("sqlite", full)
+	s.Require().NoError(err)
+	db.SetMaxOpenConns(1)
+	_, err = db.Exec("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_format INTEGER NOT NULL DEFAULT 0, step_payload BLOB)")
+	s.Require().NoError(err)
+	for idx, payload := range payloads {
+		_, err = db.Exec("INSERT INTO steps (idx, step_format, step_payload) VALUES (?, 0, ?)", idx, payload)
+		s.Require().NoError(err)
+	}
+	s.Require().NoError(db.Close())
 }
 
 func (s *MainTestSuite) addTool(slug string, edit func(*agenttoolsv1.Tool)) {
@@ -478,4 +502,55 @@ func (s *MainTestSuite) TestSchemaInferReadsCodexRollouts() {
 
 	s.Require().Equal(exitOK, got.code)
 	s.Require().Contains(got.stdout, "codex: 1 files, 1 records")
+}
+
+func (s *MainTestSuite) TestSchemaInferHelpListsEveryVendorAndTheAssumedVersionFlag() {
+	got := s.run(s.root, schemaCommand, "infer", "-h")
+
+	s.Require().Equal(exitOK, got.code)
+	s.Require().Empty(got.stdout)
+	for _, want := range []string{
+		"antigravity|claude|codex",
+		"<cascade_id>.db conversations of Antigravity (agy); version from agy --version",
+		"<session>.jsonl and agent-*.jsonl of Claude Code; version from the version key",
+		"rollout-*.jsonl of Codex; version from payload.cli_version",
+		"-assume-harness-version",
+	} {
+		s.Require().Contains(got.stderr, want)
+	}
+}
+
+func (s *MainTestSuite) TestSchemaInferReadsAntigravityConversations() {
+	s.writeConversation("conversations/"+conversationLog, []byte{}, []byte{})
+	s.writeFile("conversations/conversation_summaries.db", "not a database")
+
+	got := s.run(s.root, schemaCommand, "infer", assumeFlag, agyVersion, "antigravity", "conversations")
+
+	s.Require().Equal(exitOK, got.code)
+	s.Require().Empty(got.stderr)
+	s.Require().Equal("antigravity: 1 files, 2 records, 0 drift findings, 0 informational\n", got.stdout)
+}
+
+func (s *MainTestSuite) TestSchemaInferOfAnAntigravityConversationWithDriftExitsOneAndPrintsNoDraft() {
+	unknownField := protowire.AppendVarint(protowire.AppendTag(nil, 999, protowire.VarintType), 1)
+	s.writeConversation(conversationLog, unknownField)
+
+	plain := s.run(s.root, schemaCommand, "infer", assumeFlag, agyVersion, "antigravity", conversationLog)
+	drafted := s.run(s.root, schemaCommand, "infer", "--draft", assumeFlag, agyVersion, "antigravity", conversationLog)
+
+	s.Require().Equal(exitFailed, plain.code)
+	s.Require().Contains(plain.stdout, "unknown field")
+	s.Require().Equal(exitFailed, drafted.code)
+	s.Require().Equal(plain.stdout, drafted.stdout)
+}
+
+func (s *MainTestSuite) TestSchemaInferAssumedVersionResolvesClaudeRecordsOfAnyVersion() {
+	s.writeFile(claudeLog, `{"type":"user","version":"1.0.0"}`)
+
+	without := s.run(s.root, schemaCommand, "infer", "claude", claudeLog)
+	assuming := s.run(s.root, schemaCommand, "infer", assumeFlag, "2.1.351", "claude", claudeLog)
+
+	s.Require().Equal(exitFailed, without.code)
+	s.Require().Equal(exitOK, assuming.code)
+	s.Require().Contains(assuming.stdout, "claude: 1 files, 1 records, 0 drift findings")
 }

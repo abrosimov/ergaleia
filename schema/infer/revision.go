@@ -15,6 +15,12 @@ import (
 
 const vendorPackagePrefix = "ergaleia.third_party."
 
+// A binary vendor's catalogue registers its messages under "<vendor>.<revision>." in front of the name the vendor's own
+// binary writes in a type_url.
+func revisionTypePrefix(vendor, revision string) string {
+	return vendor + "." + revision + "."
+}
+
 type discriminator struct {
 	keyPath string
 	keys    []string

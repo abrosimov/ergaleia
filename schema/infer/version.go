@@ -105,22 +105,28 @@ func compareVersionText(a, b string) int {
 }
 
 const (
-	reasonNoVersion        = "no version in the record or its file"
-	reasonUnparseable      = "version is not dotted numbers"
-	reasonBelowCatalogue   = "version below every catalogue entry"
-	reasonNotInCatalogue   = "no catalogue entry for the version"
-	reasonRevisionNotBuilt = "catalogue revision not built into this binary"
+	reasonNoVersion         = "no version in the record or its file"
+	reasonUnparseable       = "version is not dotted numbers"
+	reasonBelowCatalogue    = "version below every catalogue entry"
+	reasonNotInCatalogue    = "no catalogue entry for the version"
+	reasonRevisionNotBuilt  = "catalogue revision not built into this binary"
+	reasonNoStepMessage     = "catalogue entry names no step message"
+	reasonNoMetadataMessage = "catalogue entry names no metadata message"
 )
 
 type catalogueEntry struct {
-	version       version
-	revision      string
-	laterVersions bool
+	version         version
+	revision        string
+	stepMessage     string
+	metadataMessage string
+	laterVersions   bool
 }
 
 type resolution struct {
-	revision string
-	reason   string
+	revision        string
+	stepMessage     string
+	metadataMessage string
+	reason          string
 }
 
 type resolver struct {
@@ -139,13 +145,15 @@ func newResolver(catalogue *schemacataloguev1.Catalogue, vendor string) (*resolv
 			return nil, fmt.Errorf("catalogue entry %s %q: version is not dotted numbers", vendor, entry.GetAppVersion())
 		}
 		r.entries = append(r.entries, catalogueEntry{
-			version:       v,
-			revision:      entry.GetSchemaRevision(),
-			laterVersions: entry.GetLaterVersions(),
+			version:         v,
+			revision:        entry.GetSchemaRevision(),
+			stepMessage:     entry.GetStepMessage(),
+			metadataMessage: entry.GetMetadataMessage(),
+			laterVersions:   entry.GetLaterVersions(),
 		})
 	}
 	if len(r.entries) == 0 {
-		return nil, fmt.Errorf("the schema catalogue has no entry for vendor %s", vendor)
+		return nil, fmt.Errorf("%w for vendor %s", ErrVendorNotInCatalogue, vendor)
 	}
 	slices.SortFunc(r.entries, func(a, b catalogueEntry) int { return a.version.compare(b.version) })
 	return r, nil
@@ -178,7 +186,7 @@ func (r *resolver) lookup(appVersion string) resolution {
 	case best == nil:
 		return resolution{reason: reasonBelowCatalogue}
 	case best.laterVersions || best.version.compare(v) == 0:
-		return resolution{revision: best.revision}
+		return resolution{revision: best.revision, stepMessage: best.stepMessage, metadataMessage: best.metadataMessage}
 	default:
 		return resolution{reason: reasonNotInCatalogue}
 	}

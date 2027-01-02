@@ -12,7 +12,7 @@ import (
 	claudev1 "github.com/abrosimov/ergaleia-proto/ergaleia/third_party/claude/v1"
 	codexv1 "github.com/abrosimov/ergaleia-proto/ergaleia/third_party/codex/v1"
 
-	"github.com/abrosimov/ergaleia/internal/schema/infer"
+	"github.com/abrosimov/ergaleia/schema/infer"
 )
 
 type CheckTestSuite struct {
